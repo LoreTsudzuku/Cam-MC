@@ -13,9 +13,11 @@ import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.ScaleGestureDetector
+import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
@@ -29,18 +31,25 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 
 class GridView(context: Context) : View(context) {
+    var mode = 1
     private val paint = Paint().apply {
-        color = Color.argb(150, 255, 255, 255)
+        color = Color.argb(170, 255, 255, 255)
         strokeWidth = 2f
     }
 
@@ -48,22 +57,41 @@ class GridView(context: Context) : View(context) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        for (i in 1..2) {
-            canvas.drawLine(w * i / 3, 0f, w * i / 3, h, paint)
-            canvas.drawLine(0f, h * i / 3, w, h * i / 3, paint)
+        when (mode) {
+            1 -> lines(canvas, w, h, floatArrayOf(1f / 3f, 2f / 3f))
+            2 -> lines(canvas, w, h, floatArrayOf(0.382f, 0.618f))
+            3 -> {
+                canvas.drawLine(0f, 0f, w, h, paint)
+                canvas.drawLine(w, 0f, 0f, h, paint)
+                canvas.drawLine(w / 2, 0f, w / 2, h, paint)
+                canvas.drawLine(0f, h / 2, w, h / 2, paint)
+            }
+        }
+    }
+
+    private fun lines(canvas: Canvas, w: Float, h: Float, f: FloatArray) {
+        for (x in f) {
+            canvas.drawLine(w * x, 0f, w * x, h, paint)
+            canvas.drawLine(0f, h * x, w, h * x, paint)
         }
     }
 }
 
+@OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
+    private lateinit var frame: FrameLayout
+    private lateinit var grid: GridView
     private lateinit var bar: LinearLayout
     private lateinit var panel: LinearLayout
     private lateinit var panelLabel: TextView
     private lateinit var seek: SeekBar
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var preview: Preview? = null
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
+    private var controlsReady = false
 
     private val buttons = mutableMapOf<String, Button>()
     private var active: String? = null
@@ -87,6 +115,17 @@ class MainActivity : AppCompatActivity() {
     private var aeLock = false
     private var evIndex = 0
 
+    private val ratioNames = listOf("4:3", "3:2", "16:9", "1:1", "CUSTOM")
+    private val ratioValues = listOf(3f / 4f, 2f / 3f, 9f / 16f, 1f, 0.75f)
+    private var ratioIndex = 0
+    private var customRatio = 0.75f
+
+    private val gridNames = listOf("OFF", "3x3", "GOLD", "DIAG")
+    private var gridMode = 1
+
+    private var formatList = mutableListOf(ImageCapture.OUTPUT_FORMAT_JPEG)
+    private var formatIndex = 0
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
@@ -95,13 +134,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    private fun currentRatio(): Float =
+        if (ratioIndex == 4) customRatio else ratioValues[ratioIndex]
+
+    private fun formatName(f: Int): String = when (f) {
+        ImageCapture.OUTPUT_FORMAT_RAW -> "RAW"
+        ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> "RAW+JPG"
+        else -> "JPEG"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val root = FrameLayout(this)
-        previewView = PreviewView(this)
-        root.addView(previewView)
-        root.addView(GridView(this))
+        root.setBackgroundColor(Color.BLACK)
+
+        frame = FrameLayout(this)
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        grid = GridView(this)
+        frame.addView(previewView)
+        frame.addView(grid)
+        root.addView(frame, FrameLayout.LayoutParams(10, 10))
+        updateFrame()
 
         val shutter = Button(this).apply {
             text = "CLICK"
@@ -185,12 +241,21 @@ class MainActivity : AppCompatActivity() {
                         manualFocus = focusMin * p / 100f
                         applyOptions()
                     }
+                    "RATIO" -> {
+                        customRatio = 0.4f + p / 100f * 1.2f
+                    }
                 }
                 refreshButtons()
             }
 
             override fun onStartTrackingTouch(s: SeekBar?) {}
-            override fun onStopTrackingTouch(s: SeekBar?) {}
+
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                if (active == "RATIO") {
+                    updateFrame()
+                    bindCamera()
+                }
+            }
         })
 
         val scaleDetector = ScaleGestureDetector(this,
@@ -216,19 +281,96 @@ class MainActivity : AppCompatActivity() {
         else permissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
+    private fun updateFrame() {
+        val screenW = resources.displayMetrics.widthPixels
+        val maxH = resources.displayMetrics.heightPixels - dp(56) - dp(110)
+        val r = currentRatio()
+        val w = minOf(screenW, (maxH * r).toInt())
+        val h = (w / r).toInt()
+        frame.layoutParams = FrameLayout.LayoutParams(w, h).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(56)
+        }
+    }
+
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
-            val preview = Preview.Builder().build()
+            cameraProvider = provider
+
+            val aspect = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+            val previewSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspect)
+                .build()
+            preview = Preview.Builder()
+                .setResolutionSelector(previewSelector)
+                .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-            imageCapture = ImageCapture.Builder().build()
-            provider.unbindAll()
-            camera = provider.bindToLifecycle(
-                this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture
-            )
-            setupControls()
+
+            val formats = mutableListOf(ImageCapture.OUTPUT_FORMAT_JPEG)
+            try {
+                val caps = ImageCapture.getImageCaptureCapabilities(
+                    provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA)
+                )
+                val supported = caps.supportedOutputFormats
+                if (supported.contains(ImageCapture.OUTPUT_FORMAT_RAW)) {
+                    formats.add(ImageCapture.OUTPUT_FORMAT_RAW)
+                }
+                if (supported.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
+                    formats.add(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                }
+            } catch (e: Exception) {
+            }
+            formatList = formats
+            formatIndex = 0
+
+            buildImageCapture()
+            bindCamera()
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun buildImageCapture() {
+        val format = formatList[formatIndex]
+        val builder = ImageCapture.Builder().setOutputFormat(format)
+        if (format == ImageCapture.OUTPUT_FORMAT_JPEG) {
+            val captureSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                .build()
+            builder.setResolutionSelector(captureSelector)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setJpegQuality(100)
+        }
+        imageCapture = builder.build()
+    }
+
+    private fun bindCamera() {
+        val provider = cameraProvider ?: return
+        val p = preview ?: return
+        val ic = imageCapture ?: return
+        val r = currentRatio()
+        val viewPort = ViewPort.Builder(
+            Rational((r * 1000).toInt(), 1000),
+            previewView.display?.rotation ?: Surface.ROTATION_0
+        ).setScaleType(ViewPort.FILL_CENTER).build()
+        val group = UseCaseGroup.Builder()
+            .setViewPort(viewPort)
+            .addUseCase(p)
+            .addUseCase(ic)
+            .build()
+        provider.unbindAll()
+        camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group)
+        if (!controlsReady) {
+            controlsReady = true
+            setupControls()
+        } else {
+            applyOptions()
+            try {
+                camera?.cameraControl?.setExposureCompensationIndex(evIndex)
+            } catch (e: Exception) {
+            }
+        }
     }
 
     // ---------- manual controls ----------
@@ -284,10 +426,53 @@ class MainActivity : AppCompatActivity() {
         }
         if (hasFocus) addButton("FOCUS") { select("FOCUS") }
         if (evSupported) addButton("EV") { select("EV") }
-        if (hasAeLock) addButton("AE-L") {
-            aeLock = !aeLock
-            applyOptions()
+        if (hasAeLock) addButton("AE") {
+            if (manualIso != null) {
+                Toast.makeText(
+                    this, "Tap AUTO first. Manual ISO/SHUTTER overrides AE.", Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                aeLock = !aeLock
+                applyOptions()
+                refreshButtons()
+                Toast.makeText(
+                    this,
+                    if (aeLock) "AE-L: exposure locked (still subject)"
+                    else "AE-C: exposure follows the scene (moving subject)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        addButton("RATIO") {
+            ratioIndex = (ratioIndex + 1) % ratioNames.size
+            if (active == "RATIO") {
+                active = null
+                panel.visibility = View.GONE
+            }
+            updateFrame()
+            bindCamera()
+            if (ratioIndex == 4) select("RATIO")
             refreshButtons()
+        }
+        addButton("GRID") {
+            gridMode = (gridMode + 1) % gridNames.size
+            grid.mode = gridMode
+            grid.invalidate()
+            refreshButtons()
+        }
+        if (formatList.size > 1) addButton("FORMAT") {
+            formatIndex = (formatIndex + 1) % formatList.size
+            buildImageCapture()
+            bindCamera()
+            refreshButtons()
+            val f = formatList[formatIndex]
+            if (f != ImageCapture.OUTPUT_FORMAT_JPEG) {
+                Toast.makeText(
+                    this,
+                    "${formatName(f)}: DNG saves the full sensor, ratio crop does not apply to it",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
         addButton("AUTO") { resetAuto() }
         refreshButtons()
@@ -312,15 +497,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshButtons() {
         for ((name, b) in buttons) {
+            when (name) {
+                "AE" -> b.text = if (aeLock) "AE-L" else "AE-C"
+                "RATIO" -> b.text = "RATIO " + ratioNames[ratioIndex]
+                "GRID" -> b.text = "GRID " + gridNames[gridMode]
+                "FORMAT" -> b.text = formatName(formatList[formatIndex])
+            }
             val on = when (name) {
                 "ISO", "SHUTTER" -> manualIso != null
                 "EV" -> evIndex != 0
                 "FOCUS" -> manualFocus != null
-                "AE-L" -> aeLock
                 else -> false
             }
             val color = when {
                 name == active -> "#EF6C00"
+                name == "AE" -> if (aeLock) "#C62828" else "#1565C0"
+                name == "FORMAT" ->
+                    if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) "#6A1B9A"
+                    else "#444444"
                 on -> "#2E7D32"
                 else -> "#444444"
             }
@@ -358,6 +552,10 @@ class MainActivity : AppCompatActivity() {
                 seek.max = 100
                 seek.progress = (((manualFocus ?: 0f) / focusMin) * 100).toInt().coerceIn(0, 100)
             }
+            "RATIO" -> {
+                seek.max = 100
+                seek.progress = ((customRatio - 0.4f) / 1.2f * 100).toInt().coerceIn(0, 100)
+            }
         }
         panelLabel.text = labelFor(name, seek.progress)
         refreshButtons()
@@ -392,15 +590,17 @@ class MainActivity : AppCompatActivity() {
                 )
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, ss)
+            } else {
+                b.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON
+                )
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLock)
             }
             if (focus != null) {
                 b.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF
                 )
                 b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
-            }
-            if (aeLock) {
-                b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
             }
             Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
         } catch (e: Exception) {
@@ -435,6 +635,7 @@ class MainActivity : AppCompatActivity() {
         "ISO" -> "ISO ${isoAt(p)}"
         "SHUTTER" -> "SHUTTER ${fmtShutter(ssAt(p))}"
         "EV" -> String.format("EV %+.1f", (evMin + p) * evStep)
+        "RATIO" -> String.format("CUSTOM  1 : %.2f", 1f / (0.4f + p / 100f * 1.2f))
         else -> {
             val d = focusMin * p / 100f
             if (d < 0.01f) "FOCUS ∞" else String.format("FOCUS %.2f m", 1f / d)
@@ -443,29 +644,58 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- photo ----------
 
-    private fun takePhoto() {
-        val capture = imageCapture ?: return
+    private fun outputOptions(fileName: String, mime: String): ImageCapture.OutputFileOptions {
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "CamMC_${System.currentTimeMillis()}")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamMC")
             }
         }
-        val options = ImageCapture.OutputFileOptions.Builder(
+        return ImageCapture.OutputFileOptions.Builder(
             contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
         ).build()
+    }
 
-        capture.takePicture(options, ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                    Toast.makeText(this@MainActivity, "Photo saved", Toast.LENGTH_SHORT).show()
-                }
+    private fun takePhoto() {
+        val capture = imageCapture ?: return
+        val format = formatList[formatIndex]
+        val base = "CamMC_${System.currentTimeMillis()}"
+        val expected = if (format == ImageCapture.OUTPUT_FORMAT_RAW_JPEG) 2 else 1
+        var done = 0
 
-                override fun onError(e: ImageCaptureException) {
-                    Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+        val callback = object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                done++
+                if (done == expected) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Photo saved (${formatName(format)})",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
-            })
+            }
+
+            override fun onError(e: ImageCaptureException) {
+                Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+        val executor = ContextCompat.getMainExecutor(this)
+
+        when (format) {
+            ImageCapture.OUTPUT_FORMAT_RAW -> capture.takePicture(
+                outputOptions("$base.dng", "image/x-adobe-dng"), executor, callback
+            )
+            ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> capture.takePicture(
+                outputOptions("$base.dng", "image/x-adobe-dng"),
+                outputOptions("$base.jpg", "image/jpeg"),
+                executor,
+                callback
+            )
+            else -> capture.takePicture(
+                outputOptions("$base.jpg", "image/jpeg"), executor, callback
+            )
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
