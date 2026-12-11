@@ -283,6 +283,17 @@ class MainActivity : AppCompatActivity() {
     private var bracketing = false
     private var merging = false
 
+    private val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
+    private var lookIndex = 0
+    private var lookSupported = false
+    private var edgeModes = IntArray(0)
+    private var nrModes = IntArray(0)
+    private var toneModes = IntArray(0)
+    private val awbList = mutableListOf(CameraMetadata.CONTROL_AWB_MODE_AUTO)
+    private var awbIndex = 0
+    private val speedNames = mutableListOf("QUAL", "FAST")
+    private var speedIndex = 0
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
@@ -298,6 +309,15 @@ class MainActivity : AppCompatActivity() {
         ImageCapture.OUTPUT_FORMAT_RAW -> "RAW"
         ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> "RAW+JPG"
         else -> "JPEG"
+    }
+
+    private fun awbName(m: Int): String = when (m) {
+        CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT -> "DAY"
+        CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT -> "CLOUD"
+        CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT -> "TUNGSTEN"
+        CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT -> "FLUOR"
+        CameraMetadata.CONTROL_AWB_MODE_SHADE -> "SHADE"
+        else -> "AUTO"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -495,8 +515,13 @@ class MainActivity : AppCompatActivity() {
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                 .build()
+            val mode = when (speedNames[speedIndex]) {
+                "FAST" -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                "ZSL" -> ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+                else -> ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            }
             builder.setResolutionSelector(captureSelector)
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setCaptureMode(mode)
                 .setJpegQuality(100)
         }
         imageCapture = builder.build()
@@ -566,6 +591,41 @@ class MainActivity : AppCompatActivity() {
             hasAeLock = info.getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE
             ) == true
+
+            edgeModes = info.getCameraCharacteristic(
+                CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES
+            ) ?: IntArray(0)
+            nrModes = info.getCameraCharacteristic(
+                CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES
+            ) ?: IntArray(0)
+            toneModes = info.getCameraCharacteristic(
+                CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES
+            ) ?: IntArray(0)
+            lookSupported = toneModes.contains(CameraMetadata.TONEMAP_MODE_PRESET_CURVE) ||
+                edgeModes.size > 1 || nrModes.size > 1
+
+            val awbAvail = info.getCameraCharacteristic(
+                CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES
+            ) ?: IntArray(0)
+            awbList.clear()
+            awbList.add(CameraMetadata.CONTROL_AWB_MODE_AUTO)
+            val presets = listOf(
+                CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT,
+                CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+                CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT,
+                CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT,
+                CameraMetadata.CONTROL_AWB_MODE_SHADE
+            )
+            for (m in presets) {
+                if (awbAvail.contains(m)) awbList.add(m)
+            }
+        } catch (e: Exception) {
+        }
+
+        try {
+            if (cam.cameraInfo.isZslSupported && !speedNames.contains("ZSL")) {
+                speedNames.add("ZSL")
+            }
         } catch (e: Exception) {
         }
 
@@ -630,6 +690,34 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+        }
+        if (lookSupported) addButton("LOOK") {
+            lookIndex = (lookIndex + 1) % lookNames.size
+            applyOptions()
+            refreshButtons()
+            val msg = when (lookIndex) {
+                1 -> "NATURAL: effects off, sRGB tone curve, mild sharpening"
+                2 -> "NEUTRAL: like NATURAL, with sharpening off if supported"
+                else -> "STD: phone default processing"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+        if (awbList.size > 1) addButton("WB") {
+            awbIndex = (awbIndex + 1) % awbList.size
+            applyOptions()
+            refreshButtons()
+        }
+        addButton("CAP") {
+            speedIndex = (speedIndex + 1) % speedNames.size
+            buildImageCapture()
+            bindCamera()
+            refreshButtons()
+            val msg = when (speedNames[speedIndex]) {
+                "FAST" -> "FAST: quicker capture, lighter processing (JPEG)"
+                "ZSL" -> "ZSL: saves the frame you see in the preview (JPEG)"
+                else -> "QUAL: slower capture, maximum quality (JPEG)"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
         addButton("RATIO") {
             ratioIndex = (ratioIndex + 1) % ratioNames.size
@@ -738,6 +826,9 @@ class MainActivity : AppCompatActivity() {
         for ((name, b) in buttons) {
             when (name) {
                 "AE" -> b.text = if (aeLock) "AE-L" else "AE-C"
+                "LOOK" -> b.text = "LOOK " + lookNames[lookIndex]
+                "WB" -> b.text = "WB " + awbName(awbList[awbIndex])
+                "CAP" -> b.text = "CAP " + speedNames[speedIndex]
                 "RATIO" -> b.text = "RATIO " + ratioNames[ratioIndex]
                 "GRID" -> b.text = "GRID " + gridNames[gridMode]
                 "FORMAT" -> b.text = formatName(formatList[formatIndex])
@@ -749,6 +840,9 @@ class MainActivity : AppCompatActivity() {
                 "ISO", "SHUTTER" -> manualIso != null
                 "EV" -> evIndex != 0
                 "FOCUS" -> manualFocus != null
+                "LOOK" -> lookIndex != 0
+                "WB" -> awbIndex != 0
+                "CAP" -> speedIndex != 0
                 else -> false
             }
             val color = when {
@@ -847,6 +941,44 @@ class MainActivity : AppCompatActivity() {
                 )
                 b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
             }
+
+            val awb = awbList.getOrElse(awbIndex) { CameraMetadata.CONTROL_AWB_MODE_AUTO }
+            if (awb != CameraMetadata.CONTROL_AWB_MODE_AUTO) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awb)
+            }
+
+            if (lookIndex != 0) {
+                b.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO
+                )
+                b.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_EFFECT_MODE, CameraMetadata.CONTROL_EFFECT_MODE_OFF
+                )
+                if (toneModes.contains(CameraMetadata.TONEMAP_MODE_PRESET_CURVE)) {
+                    b.setCaptureRequestOption(
+                        CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_PRESET_CURVE
+                    )
+                    b.setCaptureRequestOption(
+                        CaptureRequest.TONEMAP_PRESET_CURVE,
+                        CameraMetadata.TONEMAP_PRESET_CURVE_SRGB
+                    )
+                }
+                val wantEdge =
+                    if (lookIndex == 2) CameraMetadata.EDGE_MODE_OFF
+                    else CameraMetadata.EDGE_MODE_FAST
+                if (edgeModes.contains(wantEdge)) {
+                    b.setCaptureRequestOption(CaptureRequest.EDGE_MODE, wantEdge)
+                }
+                val wantNr =
+                    if (lookIndex == 2 &&
+                        nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                    ) CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+                    else CameraMetadata.NOISE_REDUCTION_MODE_FAST
+                if (nrModes.contains(wantNr)) {
+                    b.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, wantNr)
+                }
+            }
+
             Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
         } catch (e: Exception) {
             Toast.makeText(this, "Control error: ${e.message}", Toast.LENGTH_SHORT).show()
