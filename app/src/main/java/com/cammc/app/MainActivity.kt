@@ -133,6 +133,8 @@ class MainActivity : AppCompatActivity() {
 
     private val bracketModes = mutableListOf("OFF")
     private var bracketIndex = 0
+    private val bracket1Modes = mutableListOf("OFF")
+    private var bracket1Index = 0
     private var bracketing = false
 
     private val permissionLauncher =
@@ -440,6 +442,15 @@ class MainActivity : AppCompatActivity() {
             bracketModes.add("FOC 5")
         }
 
+        bracket1Modes.clear()
+        bracket1Modes.add("OFF")
+        if ((evSupported || hasManual) && hasFocus) {
+            bracket1Modes.add("E3F3")
+            bracket1Modes.add("E3F5")
+            bracket1Modes.add("E5F3")
+            bracket1Modes.add("E5F5")
+        }
+
         if (hasManual) {
             addButton("ISO") { select("ISO") }
             addButton("SHUTTER") { select("SHUTTER") }
@@ -496,6 +507,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (bracketModes.size > 1) addButton("BKT") {
             bracketIndex = (bracketIndex + 1) % bracketModes.size
+            if (bracketIndex != 0) bracket1Index = 0
             refreshButtons()
             val m = bracketModes[bracketIndex]
             val msg = when (m) {
@@ -504,6 +516,20 @@ class MainActivity : AppCompatActivity() {
                 "FOC 3" -> "Focus bracket: 3 shots"
                 "FOC 5" -> "Focus bracket: 5 shots"
                 else -> "Bracketing off"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+        if (bracket1Modes.size > 1) addButton("BKT-1") {
+            bracket1Index = (bracket1Index + 1) % bracket1Modes.size
+            if (bracket1Index != 0) bracketIndex = 0
+            refreshButtons()
+            val m = bracket1Modes[bracket1Index]
+            val msg = when (m) {
+                "E3F3" -> "Combined: 3 exposures x 3 focus points = 9 shots"
+                "E3F5" -> "Combined: 3 exposures x 5 focus points = 15 shots"
+                "E5F3" -> "Combined: 5 exposures x 3 focus points = 15 shots"
+                "E5F5" -> "Combined: 5 exposures x 5 focus points = 25 shots"
+                else -> "Combined bracketing off"
             }
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
@@ -536,6 +562,7 @@ class MainActivity : AppCompatActivity() {
                 "GRID" -> b.text = "GRID " + gridNames[gridMode]
                 "FORMAT" -> b.text = formatName(formatList[formatIndex])
                 "BKT" -> b.text = "BKT " + bracketModes[bracketIndex]
+                "BKT-1" -> b.text = "BKT-1 " + bracket1Modes[bracket1Index]
             }
             val on = when (name) {
                 "ISO", "SHUTTER" -> manualIso != null
@@ -550,6 +577,7 @@ class MainActivity : AppCompatActivity() {
                     if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) "#6A1B9A"
                     else "#444444"
                 name == "BKT" -> if (bracketIndex != 0) "#00838F" else "#444444"
+                name == "BKT-1" -> if (bracket1Index != 0) "#00695C" else "#444444"
                 on -> "#2E7D32"
                 else -> "#444444"
             }
@@ -753,16 +781,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun takePhoto() {
         if (bracketing) return
+        when (bracket1Modes[bracket1Index]) {
+            "E3F3" -> { runBracket(3, 3); return }
+            "E3F5" -> { runBracket(3, 5); return }
+            "E5F3" -> { runBracket(5, 3); return }
+            "E5F5" -> { runBracket(5, 5); return }
+        }
         when (bracketModes[bracketIndex]) {
-            "EXP 3" -> runBracket(true, 3)
-            "EXP 5" -> runBracket(true, 5)
-            "FOC 3" -> runBracket(false, 3)
-            "FOC 5" -> runBracket(false, 5)
+            "EXP 3" -> runBracket(3, 0)
+            "EXP 5" -> runBracket(5, 0)
+            "FOC 3" -> runBracket(0, 3)
+            "FOC 5" -> runBracket(0, 5)
             else -> shoot(null, null, null)
         }
     }
 
-    private fun runBracket(exposure: Boolean, count: Int) {
+    private fun runBracket(expCount: Int, focCount: Int) {
         if (camera == null) return
         val origIso = manualIso
         val origSs = manualShutter
@@ -770,34 +804,53 @@ class MainActivity : AppCompatActivity() {
         val origEv = evIndex
         val origLock = aeLock
 
-        if (exposure && origIso == null && !evSupported) {
+        if (expCount > 0 && origIso == null && !evSupported) {
             Toast.makeText(this, "Set ISO and SHUTTER first for exposure bracketing", Toast.LENGTH_LONG).show()
             return
         }
-
-        val stops: List<Float> = if (exposure) {
-            if (count == 3) listOf(-1f, 0f, 1f) else listOf(-2f, -1f, 0f, 1f, 2f)
-        } else {
-            if (origFocus != null) {
-                val step = focusMin * 0.1f
-                val h = count / 2
-                (-h..h).map { (origFocus + it * step).coerceIn(0f, focusMin) }
-            } else if (count == 3) {
-                listOf(1f, 0.5f, 0f).map { it * focusMin }
-            } else {
-                listOf(1f, 0.75f, 0.5f, 0.25f, 0f).map { it * focusMin }
-            }
+        if (focCount > 0 && !hasFocus) {
+            Toast.makeText(this, "This phone has no manual focus", Toast.LENGTH_LONG).show()
+            return
         }
 
+        val evStops: List<Float?> = when (expCount) {
+            0 -> listOf<Float?>(null)
+            3 -> listOf<Float?>(-1f, 0f, 1f)
+            else -> listOf<Float?>(-2f, -1f, 0f, 1f, 2f)
+        }
+        val focStops: List<Float?> = when {
+            focCount == 0 -> listOf<Float?>(null)
+            origFocus != null -> {
+                val step = focusMin * 0.1f
+                val h = focCount / 2
+                (-h..h).map { (origFocus + it * step).coerceIn(0f, focusMin) }
+            }
+            focCount == 3 -> listOf(1f, 0.5f, 0f).map { it * focusMin }
+            else -> listOf(1f, 0.75f, 0.5f, 0.25f, 0f).map { it * focusMin }
+        }
+
+        val steps = ArrayList<Pair<Float?, Float?>>()
+        for (f in focStops) {
+            for (e in evStops) {
+                steps.add(Pair(e, f))
+            }
+        }
+        val total = steps.size
+        val combined = expCount > 0 && focCount > 0
+
+        val label = when {
+            combined -> "E${expCount}F${focCount}"
+            expCount > 0 -> "EXP$expCount"
+            else -> "FOC$focCount"
+        }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val label = (if (exposure) "EXP" else "FOC") + stops.size
-        val setName = "${label}_$stamp"
-        val folder = "Pictures/CamMC/$setName"
+        val folder = "Pictures/CamMC/${label}_$stamp"
 
         bracketing = true
         aeLock = false
         val handler = Handler(Looper.getMainLooper())
         var i = 0
+        var lastFocus: Float? = origFocus
 
         fun restore() {
             manualIso = origIso
@@ -815,36 +868,52 @@ class MainActivity : AppCompatActivity() {
         }
 
         fun next() {
-            if (i >= stops.size) {
+            if (i >= total) {
                 restore()
                 Toast.makeText(
                     this, "Bracket done. Saved in $folder", Toast.LENGTH_LONG
                 ).show()
                 return
             }
-            val v = stops[i]
-            var wait = 800L
-            if (exposure) {
+            val e = steps[i].first
+            val f = steps[i].second
+            var usedEv = false
+            var focusChanged = false
+
+            if (e != null) {
                 if (origIso != null && origSs != null) {
-                    manualShutter = Math.round(origSs * Math.pow(2.0, v.toDouble()))
+                    manualShutter = Math.round(origSs * Math.pow(2.0, e.toDouble()))
                         .coerceIn(ssMin, ssMax)
-                    applyOptions()
-                    wait = 300L
                 } else {
-                    evIndex = (origEv + Math.round(v / evStep)).coerceIn(evMin, evMax)
-                    applyOptions()
-                    try {
-                        camera?.cameraControl?.setExposureCompensationIndex(evIndex)
-                    } catch (e: Exception) {
-                    }
+                    evIndex = (origEv + Math.round(e / evStep)).coerceIn(evMin, evMax)
+                    usedEv = true
                 }
-            } else {
-                manualFocus = v
-                applyOptions()
             }
-            Toast.makeText(this, "Bracket ${i + 1}/${stops.size}", Toast.LENGTH_SHORT).show()
+            if (f != null) {
+                if (f != lastFocus) focusChanged = true
+                manualFocus = f
+                lastFocus = f
+            }
+            applyOptions()
+            if (usedEv) {
+                try {
+                    camera?.cameraControl?.setExposureCompensationIndex(evIndex)
+                } catch (ex: Exception) {
+                }
+            }
+            val wait = if (focusChanged || usedEv) 800L else 300L
+
+            val fileName = if (combined) {
+                val fi = i / evStops.size + 1
+                val ei = i % evStops.size + 1
+                "${label}_F${fi}_E${ei}"
+            } else {
+                "${label}_${i + 1}of$total"
+            }
+
+            Toast.makeText(this, "Bracket ${i + 1}/$total", Toast.LENGTH_SHORT).show()
             handler.postDelayed({
-                shoot(folder, "${label}_${i + 1}of${stops.size}") { ok ->
+                shoot(folder, fileName) { ok ->
                     if (ok) {
                         i++
                         next()
