@@ -29,6 +29,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -93,7 +94,7 @@ class GridView(context: Context) : View(context) {
 object Merger {
     private const val MAX_SIDE = 2600
 
-    private class Pic(val px: IntArray, val w: Int, val h: Int)
+    class Pic(val px: IntArray, val w: Int, val h: Int)
 
     private fun decode(path: String): Pic {
         val bounds = BitmapFactory.Options()
@@ -112,6 +113,10 @@ object Merger {
         bmp.recycle()
         return Pic(px, w, h)
     }
+
+    private fun fileSrc(f: File): () -> Pic = { decode(f.path) }
+
+    private fun picSrc(p: Pic): () -> Pic = { p }
 
     private fun gray(p: Int): Int =
         (((p shr 16) and 255) * 3 + ((p shr 8) and 255) * 6 + (p and 255)) / 10
@@ -153,8 +158,8 @@ object Merger {
         }
     }
 
-    fun focusStack(files: List<File>): Bitmap {
-        val first = decode(files[0].path)
+    private fun stackOf(srcs: List<() -> Pic>): Pic {
+        val first = srcs[0]()
         val w = first.w
         val h = first.h
         val n = w * h
@@ -165,8 +170,8 @@ object Merger {
         contrast(first.px, w, h, s)
         boxBlur(s, t, w, h, 3)
         System.arraycopy(s, 0, best, 0, n)
-        for (k in 1 until files.size) {
-            val pic = decode(files[k].path)
+        for (k in 1 until srcs.size) {
+            val pic = srcs[k]()
             if (pic.w != w || pic.h != h) throw IllegalStateException("Size mismatch")
             contrast(pic.px, w, h, s)
             boxBlur(s, t, w, h, 3)
@@ -177,11 +182,11 @@ object Merger {
                 }
             }
         }
-        return Bitmap.createBitmap(result, w, h, Bitmap.Config.ARGB_8888)
+        return Pic(result, w, h)
     }
 
-    fun hdr(files: List<File>): Bitmap {
-        val first = decode(files[0].path)
+    private fun hdrOf(srcs: List<() -> Pic>): Pic {
+        val first = srcs[0]()
         val w = first.w
         val h = first.h
         val n = w * h
@@ -191,8 +196,8 @@ object Merger {
         val accW = FloatArray(n)
         val wt = FloatArray(n)
         val t = FloatArray(n)
-        for (k in files.indices) {
-            val pic = if (k == 0) first else decode(files[k].path)
+        for (k in srcs.indices) {
+            val pic = if (k == 0) first else srcs[k]()
             if (pic.w != w || pic.h != h) throw IllegalStateException("Size mismatch")
             contrast(pic.px, w, h, wt)
             for (i in 0 until n) {
@@ -221,7 +226,24 @@ object Merger {
             val b = (accB[i] / accW[i]).toInt().coerceIn(0, 255)
             out[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
         }
-        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        return Pic(out, w, h)
+    }
+
+    private fun toBitmap(p: Pic): Bitmap =
+        Bitmap.createBitmap(p.px, p.w, p.h, Bitmap.Config.ARGB_8888)
+
+    fun focusStack(files: List<File>): Bitmap =
+        toBitmap(stackOf(files.map { fileSrc(it) }))
+
+    fun hdr(files: List<File>): Bitmap =
+        toBitmap(hdrOf(files.map { fileSrc(it) }))
+
+    fun combined(groups: List<List<File>>): Bitmap {
+        val perFocus = ArrayList<Pic>()
+        for (g in groups) {
+            perFocus.add(hdrOf(g.map { fileSrc(it) }))
+        }
+        return toBitmap(stackOf(perFocus.map { picSrc(it) }))
     }
 }
 
@@ -235,6 +257,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var panel: LinearLayout
     private lateinit var panelLabel: TextView
     private lateinit var seek: SeekBar
+    private lateinit var shutterBtn: Button
+    private lateinit var busyBox: LinearLayout
+    private lateinit var busyBar: ProgressBar
+    private lateinit var busyText: TextView
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var doneRunnable: Runnable? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var preview: Preview? = null
     private var imageCapture: ImageCapture? = null
@@ -280,8 +308,10 @@ class MainActivity : AppCompatActivity() {
     private var bracket1Index = 0
     private val bracket2Modes = mutableListOf("OFF")
     private var bracket2Index = 0
+    private var combineOn = false
     private var bracketing = false
     private var merging = false
+    private var capturing = false
 
     private val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
     private var lookIndex = 0
@@ -320,6 +350,39 @@ class MainActivity : AppCompatActivity() {
         else -> "AUTO"
     }
 
+    // ---------- progress overlay ----------
+
+    private fun showBusy(text: String) {
+        doneRunnable?.let { uiHandler.removeCallbacks(it) }
+        busyBar.visibility = View.VISIBLE
+        busyText.text = text
+        busyBox.visibility = View.VISIBLE
+        shutterBtn.isEnabled = false
+        shutterBtn.alpha = 0.4f
+        shutterBtn.text = "WAIT"
+    }
+
+    private fun hideBusy() {
+        doneRunnable?.let { uiHandler.removeCallbacks(it) }
+        busyBox.visibility = View.GONE
+        shutterBtn.isEnabled = true
+        shutterBtn.alpha = 1f
+        shutterBtn.text = "CLICK"
+    }
+
+    private fun flashDone(text: String, ms: Long = 1800L) {
+        doneRunnable?.let { uiHandler.removeCallbacks(it) }
+        busyBar.visibility = View.GONE
+        busyText.text = "✓ $text"
+        busyBox.visibility = View.VISIBLE
+        shutterBtn.isEnabled = true
+        shutterBtn.alpha = 1f
+        shutterBtn.text = "CLICK"
+        val r = Runnable { busyBox.visibility = View.GONE }
+        doneRunnable = r
+        uiHandler.postDelayed(r, ms)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -336,7 +399,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(frame, FrameLayout.LayoutParams(10, 10))
         updateFrame()
 
-        val shutter = Button(this).apply {
+        shutterBtn = Button(this).apply {
             text = "CLICK"
             setOnClickListener { takePhoto() }
         }
@@ -347,7 +410,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             bottomMargin = 120
         }
-        root.addView(shutter, shutterParams)
+        root.addView(shutterBtn, shutterParams)
 
         bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -388,6 +451,29 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.TOP
                 topMargin = dp(56)
             }
+        )
+
+        busyBar = ProgressBar(this)
+        busyText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(dp(12), 0, 0, 0)
+        }
+        busyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(210, 0, 0, 0))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            visibility = View.GONE
+            addView(busyBar, LinearLayout.LayoutParams(dp(28), dp(28)))
+            addView(busyText)
+        }
+        root.addView(
+            busyBox,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER }
         )
         setContentView(root)
 
@@ -801,6 +887,18 @@ class MainActivity : AppCompatActivity() {
             }
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
+        if (bracketModes.size > 1 || bracket1Modes.size > 1) addButton("COMBINE") {
+            combineOn = !combineOn
+            refreshButtons()
+            Toast.makeText(
+                this,
+                if (combineOn)
+                    "COMBINE ON: BKT and BKT-1 sets are merged into ONE photo and the extra shots are deleted (JPEG only)"
+                else
+                    "COMBINE OFF: every shot is saved separately in a folder",
+                Toast.LENGTH_LONG
+            ).show()
+        }
         addButton("AUTO") { resetAuto() }
         refreshButtons()
     }
@@ -835,6 +933,7 @@ class MainActivity : AppCompatActivity() {
                 "BKT" -> b.text = "BKT " + bracketModes[bracketIndex]
                 "BKT-1" -> b.text = "BKT-1 " + bracket1Modes[bracket1Index]
                 "BKT-2" -> b.text = "BKT-2 " + bracket2Modes[bracket2Index]
+                "COMBINE" -> b.text = if (combineOn) "COMBINE ON" else "COMBINE OFF"
             }
             val on = when (name) {
                 "ISO", "SHUTTER" -> manualIso != null
@@ -843,6 +942,7 @@ class MainActivity : AppCompatActivity() {
                 "LOOK" -> lookIndex != 0
                 "WB" -> awbIndex != 0
                 "CAP" -> speedIndex != 0
+                "COMBINE" -> combineOn
                 else -> false
             }
             val color = when {
@@ -1056,13 +1156,6 @@ class MainActivity : AppCompatActivity() {
                 done++
                 if (done == expected && !finished) {
                     finished = true
-                    if (onFinished == null) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Photo saved (${formatName(format)})",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
                     onFinished?.invoke(true)
                 }
             }
@@ -1114,7 +1207,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takePhoto() {
-        if (bracketing || merging) return
+        if (bracketing || merging || capturing) return
         when (bracket2Modes[bracket2Index]) {
             "STK3" -> { runBracket(0, 3, true); return }
             "STK5" -> { runBracket(0, 5, true); return }
@@ -1122,17 +1215,24 @@ class MainActivity : AppCompatActivity() {
             "HDR5" -> { runBracket(5, 0, true); return }
         }
         when (bracket1Modes[bracket1Index]) {
-            "E3F3" -> { runBracket(3, 3, false); return }
-            "E3F5" -> { runBracket(3, 5, false); return }
-            "E5F3" -> { runBracket(5, 3, false); return }
-            "E5F5" -> { runBracket(5, 5, false); return }
+            "E3F3" -> { runBracket(3, 3, combineOn); return }
+            "E3F5" -> { runBracket(3, 5, combineOn); return }
+            "E5F3" -> { runBracket(5, 3, combineOn); return }
+            "E5F5" -> { runBracket(5, 5, combineOn); return }
         }
         when (bracketModes[bracketIndex]) {
-            "EXP 3" -> runBracket(3, 0, false)
-            "EXP 5" -> runBracket(5, 0, false)
-            "FOC 3" -> runBracket(0, 3, false)
-            "FOC 5" -> runBracket(0, 5, false)
-            else -> shoot(null, null, null)
+            "EXP 3" -> { runBracket(3, 0, combineOn); return }
+            "EXP 5" -> { runBracket(5, 0, combineOn); return }
+            "FOC 3" -> { runBracket(0, 3, combineOn); return }
+            "FOC 5" -> { runBracket(0, 5, combineOn); return }
+        }
+        val format = formatList[formatIndex]
+        capturing = true
+        showBusy("Processing photo...")
+        shoot(null, null) { ok ->
+            capturing = false
+            if (ok) flashDone("Photo saved (${formatName(format)})")
+            else hideBusy()
         }
     }
 
@@ -1145,7 +1245,9 @@ class MainActivity : AppCompatActivity() {
         val origLock = aeLock
 
         if (merge && formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
-            Toast.makeText(this, "BKT-2 needs JPEG. Tap FORMAT to switch to JPEG.", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this, "Merging needs JPEG. Tap FORMAT to switch to JPEG.", Toast.LENGTH_LONG
+            ).show()
             return
         }
         if (expCount > 0 && origIso == null && !evSupported) {
@@ -1183,6 +1285,7 @@ class MainActivity : AppCompatActivity() {
         val combined = expCount > 0 && focCount > 0
 
         val label = when {
+            merge && combined -> "MIX_E${expCount}F${focCount}"
             merge && focCount > 0 -> "STK$focCount"
             merge -> "HDR$expCount"
             combined -> "E${expCount}F${focCount}"
@@ -1218,11 +1321,9 @@ class MainActivity : AppCompatActivity() {
             if (i >= total) {
                 restore()
                 if (merge) {
-                    startMerge(temps, expCount > 0, label, stamp)
+                    startMerge(temps, expCount, focCount, label, stamp)
                 } else {
-                    Toast.makeText(
-                        this, "Bracket done. Saved in $folder", Toast.LENGTH_LONG
-                    ).show()
+                    flashDone("Saved $total photos in $folder", 3500L)
                 }
                 return
             }
@@ -1262,7 +1363,7 @@ class MainActivity : AppCompatActivity() {
                 "${label}_${i + 1}of$total"
             }
 
-            Toast.makeText(this, "Shot ${i + 1}/$total", Toast.LENGTH_SHORT).show()
+            showBusy("Shot ${i + 1}/$total" + if (merge) "  (merge after)" else "")
             handler.postDelayed({
                 if (merge) {
                     val tf = File(cacheDir, "merge_${stamp}_$i.jpg")
@@ -1273,6 +1374,7 @@ class MainActivity : AppCompatActivity() {
                             next()
                         } else {
                             restore()
+                            hideBusy()
                             temps.forEach { it.delete() }
                         }
                     }
@@ -1283,6 +1385,7 @@ class MainActivity : AppCompatActivity() {
                             next()
                         } else {
                             restore()
+                            hideBusy()
                         }
                     }
                 }
@@ -1335,14 +1438,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startMerge(files: List<File>, hdr: Boolean, label: String, stamp: String) {
+    private fun startMerge(
+        files: List<File>,
+        expCount: Int,
+        focCount: Int,
+        label: String,
+        stamp: String
+    ) {
         merging = true
-        Toast.makeText(
-            this, "Merging ${files.size} shots... please wait", Toast.LENGTH_LONG
-        ).show()
+        showBusy("Merging ${files.size} shots...\nplease wait, this can take up to a minute")
         Thread {
             val msg: String = try {
-                val merged = if (hdr) Merger.hdr(files) else Merger.focusStack(files)
+                val merged = when {
+                    expCount > 0 && focCount > 0 -> Merger.combined(files.chunked(expCount))
+                    expCount > 0 -> Merger.hdr(files)
+                    else -> Merger.focusStack(files)
+                }
                 val deg = orientationDegrees(files[0].path)
                 val out = if (deg != 0) {
                     val m = Matrix()
@@ -1365,7 +1476,7 @@ class MainActivity : AppCompatActivity() {
             files.forEach { it.delete() }
             runOnUiThread {
                 merging = false
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                flashDone(msg, 4500L)
             }
         }.start()
     }
