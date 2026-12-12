@@ -57,8 +57,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class GridView(context: Context) : View(context) {
     var mode = 1
@@ -93,15 +96,22 @@ class GridView(context: Context) : View(context) {
 
 object Merger {
     private const val MAX_SIDE = 2600
+    private const val SMALL_SIDE = 1000
 
     class Pic(val px: IntArray, val w: Int, val h: Int)
 
-    private fun decode(path: String): Pic {
+    private class Depth(
+        val m: FloatArray,
+        val smalls: List<Pic>,
+        val subject: Int
+    )
+
+    private fun decodeMax(path: String, maxSide: Int): Pic {
         val bounds = BitmapFactory.Options()
         bounds.inJustDecodeBounds = true
         BitmapFactory.decodeFile(path, bounds)
         var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE) sample *= 2
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSide) sample *= 2
         val opts = BitmapFactory.Options()
         opts.inSampleSize = sample
         val bmp = BitmapFactory.decodeFile(path, opts)
@@ -113,6 +123,8 @@ object Merger {
         bmp.recycle()
         return Pic(px, w, h)
     }
+
+    private fun decode(path: String): Pic = decodeMax(path, MAX_SIDE)
 
     private fun fileSrc(f: File): () -> Pic = { decode(f.path) }
 
@@ -245,6 +257,268 @@ object Merger {
         }
         return toBitmap(stackOf(perFocus.map { picSrc(it) }))
     }
+
+    // ---------- bokeh + color pipeline ----------
+
+    private fun radialMask(w: Int, h: Int): FloatArray {
+        val m = FloatArray(w * h)
+        val diag = sqrt((w * w + h * h).toFloat()) / 2f
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dx = x - w / 2f
+                val dy = y - h / 2f
+                val d = sqrt(dx * dx + dy * dy) / diag
+                val t = ((d - 0.28f) / 0.5f).coerceIn(0f, 1f)
+                m[y * w + x] = t * t * (3f - 2f * t)
+            }
+        }
+        return m
+    }
+
+    private fun depthMask(files: List<File>): Depth {
+        val smalls = files.map { decodeMax(it.path, SMALL_SIDE) }
+        val w = smalls[0].w
+        val h = smalls[0].h
+        val n = w * h
+        val t = FloatArray(n)
+        val sharp = ArrayList<FloatArray>()
+        for (p in smalls) {
+            if (p.w != w || p.h != h) throw IllegalStateException("Size mismatch")
+            val s = FloatArray(n)
+            contrast(p.px, w, h, s)
+            boxBlur(s, t, w, h, 3)
+            sharp.add(s)
+        }
+        val d = FloatArray(n)
+        for (i in 0 until n) {
+            var tot = 1f
+            var acc = 0f
+            for (k in sharp.indices) {
+                val v = sharp[k][i]
+                val vv = v * v
+                tot += vv
+                acc += k * vv
+            }
+            d[i] = acc / tot
+        }
+        boxBlur(d, t, w, h, 5)
+        var sum = 0f
+        var cnt = 0
+        for (y in h * 35 / 100 until h * 65 / 100) {
+            for (x in w * 35 / 100 until w * 65 / 100) {
+                sum += d[y * w + x]
+                cnt++
+            }
+        }
+        val ds = if (cnt > 0) sum / cnt else 1f
+        val m = FloatArray(n)
+        for (i in 0 until n) {
+            m[i] = (abs(d[i] - ds) * 1.3f).coerceIn(0f, 1f)
+        }
+        boxBlur(m, t, w, h, 4)
+        val subject = Math.round(ds).coerceIn(0, files.size - 1)
+        return Depth(m, smalls, subject)
+    }
+
+    private fun bokehBlur(src: Pic, m: FloatArray, rMax: Float): IntArray {
+        val w = src.w
+        val h = src.h
+        val n = w * h
+        val px = src.px
+        val kCount = 48
+        val rots = 8
+        val tabX = FloatArray(rots * kCount)
+        val tabY = FloatArray(rots * kCount)
+        val tabR = FloatArray(kCount)
+        for (rot in 0 until rots) {
+            for (k in 0 until kCount) {
+                val rr = sqrt((k + 0.5f) / kCount)
+                val ang = k * 2.39996323f + rot * 0.7853982f / 1.7f
+                tabX[rot * kCount + k] = rr * cos(ang)
+                tabY[rot * kCount + k] = rr * sin(ang)
+                tabR[k] = rr
+            }
+        }
+        val rad = FloatArray(n)
+        for (i in 0 until n) rad[i] = m[i] * rMax
+        val out = IntArray(n)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val r = rad[i]
+                if (r < 1.2f) {
+                    out[i] = px[i]
+                    continue
+                }
+                val rot = (x * 7 + y * 13) and 7
+                val tb = rot * kCount
+                var sr = 0f
+                var sg = 0f
+                var sb = 0f
+                var sw = 0f
+                for (k in 0 until kCount) {
+                    val sx = (x + tabX[tb + k] * r).toInt().coerceIn(0, w - 1)
+                    val sy = (y + tabY[tb + k] * r).toInt().coerceIn(0, h - 1)
+                    val si = sy * w + sx
+                    val p = px[si]
+                    val pr = (p shr 16) and 255
+                    val pg = (p shr 8) and 255
+                    val pb = p and 255
+                    val lum = (pr * 3 + pg * 6 + pb) / 2550f
+                    val hl = ((lum - 0.65f) / 0.35f).coerceIn(0f, 1f)
+                    var wt = 1f + 14f * hl * hl
+                    if (rad[si] < tabR[k] * r * 0.5f) wt *= 0.06f
+                    sr += wt * pr
+                    sg += wt * pg
+                    sb += wt * pb
+                    sw += wt
+                }
+                val rr = (sr / sw).toInt().coerceIn(0, 255)
+                val gg = (sg / sw).toInt().coerceIn(0, 255)
+                val bb = (sb / sw).toInt().coerceIn(0, 255)
+                out[i] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
+            }
+        }
+        return out
+    }
+
+    private fun bil(c00: Int, c10: Int, c01: Int, c11: Int, fx: Float, fy: Float): Float =
+        (c00 * (1f - fx) + c10 * fx) * (1f - fy) + (c01 * (1f - fx) + c11 * fx) * fy
+
+    private fun composite(sharp: Pic, blur: IntArray, bw: Int, bh: Int, m: FloatArray): IntArray {
+        val w = sharp.w
+        val h = sharp.h
+        val out = IntArray(w * h)
+        val xi0 = IntArray(w)
+        val xi1 = IntArray(w)
+        val xt = FloatArray(w)
+        for (x in 0 until w) {
+            val fx = if (w > 1) x * (bw - 1f) / (w - 1f) else 0f
+            val a = fx.toInt().coerceIn(0, bw - 1)
+            xi0[x] = a
+            xi1[x] = min(a + 1, bw - 1)
+            xt[x] = fx - a
+        }
+        for (y in 0 until h) {
+            val fy = if (h > 1) y * (bh - 1f) / (h - 1f) else 0f
+            val ya = fy.toInt().coerceIn(0, bh - 1)
+            val yb = min(ya + 1, bh - 1)
+            val ty = fy - ya
+            val ra = ya * bw
+            val rb = yb * bw
+            for (x in 0 until w) {
+                val a0 = ra + xi0[x]
+                val a1 = ra + xi1[x]
+                val b0 = rb + xi0[x]
+                val b1 = rb + xi1[x]
+                val fx = xt[x]
+                val mt = m[a0] * (1f - fx) + m[a1] * fx
+                val mb = m[b0] * (1f - fx) + m[b1] * fx
+                val mm = mt * (1f - ty) + mb * ty
+                val al = (mm * 1.6f).coerceIn(0f, 1f)
+                val sp = sharp.px[y * w + x]
+                if (al <= 0.003f) {
+                    out[y * w + x] = sp
+                    continue
+                }
+                val p00 = blur[a0]
+                val p10 = blur[a1]
+                val p01 = blur[b0]
+                val p11 = blur[b1]
+                val br = bil((p00 shr 16) and 255, (p10 shr 16) and 255,
+                    (p01 shr 16) and 255, (p11 shr 16) and 255, fx, ty)
+                val bg = bil((p00 shr 8) and 255, (p10 shr 8) and 255,
+                    (p01 shr 8) and 255, (p11 shr 8) and 255, fx, ty)
+                val bb = bil(p00 and 255, p10 and 255, p01 and 255, p11 and 255, fx, ty)
+                val sr = (sp shr 16) and 255
+                val sg = (sp shr 8) and 255
+                val sb = sp and 255
+                val r = (sr * (1f - al) + br * al).toInt().coerceIn(0, 255)
+                val g = (sg * (1f - al) + bg * al).toInt().coerceIn(0, 255)
+                val b = (sb * (1f - al) + bb * al).toInt().coerceIn(0, 255)
+                out[y * w + x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return out
+    }
+
+    private fun colorize(px: IntArray, w: Int, h: Int, level: Int) {
+        val sat = if (level == 1) 0.90f else 0.80f
+        val skin = if (level == 1) 0.95f else 0.88f
+        val amt = if (level == 1) 0.45f else 0.70f
+        val n = w * h
+        val yb = FloatArray(n)
+        for (i in 0 until n) {
+            val p = px[i]
+            yb[i] = ((p shr 16) and 255) * 0.299f + ((p shr 8) and 255) * 0.587f +
+                (p and 255) * 0.114f
+        }
+        val t = FloatArray(n)
+        boxBlur(yb, t, w, h, 2)
+        for (i in 0 until n) {
+            val p = px[i]
+            var r = ((p shr 16) and 255).toFloat()
+            var g = ((p shr 8) and 255).toFloat()
+            var b = (p and 255).toFloat()
+            val y0 = r * 0.299f + g * 0.587f + b * 0.114f
+            val d = (y0 - yb[i]) * amt
+            r += d
+            g += d
+            b += d
+            val y1 = y0 + d
+            var s = sat
+            if (r >= g && g >= b && r > b + 1f) {
+                val hue = 60f * (g - b) / (r - b)
+                if (hue < 60f) {
+                    val wgt = if (hue <= 40f) 1f else (60f - hue) / 20f
+                    s *= 1f - (1f - skin) * wgt
+                }
+            }
+            r = (y1 + (r - y1) * s).coerceIn(0f, 255f)
+            g = (y1 + (g - y1) * s).coerceIn(0f, 255f)
+            b = (y1 + (b - y1) * s).coerceIn(0f, 255f)
+            px[i] = (255 shl 24) or (r.toInt() shl 16) or (g.toInt() shl 8) or b.toInt()
+        }
+    }
+
+    fun process(
+        files: List<File>,
+        bokeh: Int,
+        strength: Float,
+        color: Int,
+        progress: (String) -> Unit
+    ): Bitmap {
+        var baseFile = files[0]
+        var small: Pic? = null
+        var mask: FloatArray? = null
+        if (bokeh == 2) {
+            progress("Building depth map...")
+            val d = depthMask(files)
+            baseFile = files[d.subject]
+            small = d.smalls[d.subject]
+            mask = d.m
+        } else if (bokeh == 1) {
+            small = decodeMax(files[0].path, SMALL_SIDE)
+            mask = radialMask(small.w, small.h)
+        }
+        progress("Decoding photo...")
+        val s = decodeMax(baseFile.path, MAX_SIDE)
+        var px = s.px
+        if (small != null && mask != null) {
+            val rMax = maxOf(small.w, small.h) * 0.06f * strength
+            if (rMax >= 1.2f) {
+                progress("Rendering bokeh discs...")
+                val blurred = bokehBlur(small, mask, rMax)
+                progress("Blending...")
+                px = composite(s, blurred, small.w, small.h, mask)
+            }
+        }
+        if (color != 0) {
+            progress("Adjusting colors...")
+            colorize(px, s.w, s.h, color)
+        }
+        return Bitmap.createBitmap(px, s.w, s.h, Bitmap.Config.ARGB_8888)
+    }
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
@@ -313,6 +587,12 @@ class MainActivity : AppCompatActivity() {
     private var merging = false
     private var capturing = false
 
+    private val colorNames = listOf("OFF", "SOFT", "NATURAL")
+    private var colorIndex = 0
+    private val bokehNames = mutableListOf("OFF", "RADIAL")
+    private var bokehIndex = 0
+    private var apertureP = 15
+
     private val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
     private var lookIndex = 0
     private var lookSupported = false
@@ -348,6 +628,15 @@ class MainActivity : AppCompatActivity() {
         CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT -> "FLUOR"
         CameraMetadata.CONTROL_AWB_MODE_SHADE -> "SHADE"
         else -> "AUTO"
+    }
+
+    private fun fNumber(p: Int): Float =
+        (1.4 * Math.pow(16.0 / 1.4, p / 100.0)).toFloat()
+
+    private fun apertureStrength(): Float {
+        val f = fNumber(apertureP)
+        val s = (1f / f - 1f / 16f) / (1f / 1.4f - 1f / 16f)
+        return s.coerceIn(0f, 1f)
     }
 
     // ---------- progress overlay ----------
@@ -506,6 +795,9 @@ class MainActivity : AppCompatActivity() {
                     }
                     "RATIO" -> {
                         customRatio = 0.4f + p / 100f * 1.2f
+                    }
+                    "APERT" -> {
+                        apertureP = p
                     }
                 }
                 refreshButtons()
@@ -754,6 +1046,11 @@ class MainActivity : AppCompatActivity() {
             bracket2Modes.add("HDR5")
         }
 
+        bokehNames.clear()
+        bokehNames.add("OFF")
+        bokehNames.add("RADIAL")
+        if (hasFocus) bokehNames.add("DEPTH")
+
         if (hasManual) {
             addButton("ISO") { select("ISO") }
             addButton("SHUTTER") { select("SHUTTER") }
@@ -805,6 +1102,27 @@ class MainActivity : AppCompatActivity() {
             }
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
+        addButton("COLOR") {
+            colorIndex = (colorIndex + 1) % colorNames.size
+            refreshButtons()
+            val msg = when (colorIndex) {
+                1 -> "COLOR SOFT: lower saturation, reds pulled back, mild sharpening (JPEG, saved at ~5 MP)"
+                2 -> "COLOR NATURAL: stronger toning down of colors and reds (JPEG, saved at ~5 MP)"
+                else -> "COLOR OFF: photo saved exactly as the phone made it"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        addButton("BOKEH") {
+            bokehIndex = (bokehIndex + 1) % bokehNames.size
+            refreshButtons()
+            val msg = when (bokehNames[bokehIndex]) {
+                "RADIAL" -> "RADIAL: sharp center, blurred edges with disc bokeh. Set blur with APERT (JPEG, ~5 MP)"
+                "DEPTH" -> "DEPTH: 3 focus shots build a depth map. Hold still. Subject = what is sharp in the center (JPEG, ~5 MP)"
+                else -> "BOKEH OFF"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        addButton("APERT") { select("APERT") }
         addButton("RATIO") {
             ratioIndex = (ratioIndex + 1) % ratioNames.size
             if (active == "RATIO") {
@@ -927,6 +1245,9 @@ class MainActivity : AppCompatActivity() {
                 "LOOK" -> b.text = "LOOK " + lookNames[lookIndex]
                 "WB" -> b.text = "WB " + awbName(awbList[awbIndex])
                 "CAP" -> b.text = "CAP " + speedNames[speedIndex]
+                "COLOR" -> b.text = "COLOR " + colorNames[colorIndex]
+                "BOKEH" -> b.text = "BOKEH " + bokehNames[bokehIndex]
+                "APERT" -> b.text = String.format("APERT f/%.1f", fNumber(apertureP))
                 "RATIO" -> b.text = "RATIO " + ratioNames[ratioIndex]
                 "GRID" -> b.text = "GRID " + gridNames[gridMode]
                 "FORMAT" -> b.text = formatName(formatList[formatIndex])
@@ -942,6 +1263,8 @@ class MainActivity : AppCompatActivity() {
                 "LOOK" -> lookIndex != 0
                 "WB" -> awbIndex != 0
                 "CAP" -> speedIndex != 0
+                "COLOR" -> colorIndex != 0
+                "BOKEH" -> bokehIndex != 0
                 "COMBINE" -> combineOn
                 else -> false
             }
@@ -994,6 +1317,10 @@ class MainActivity : AppCompatActivity() {
             "RATIO" -> {
                 seek.max = 100
                 seek.progress = ((customRatio - 0.4f) / 1.2f * 100).toInt().coerceIn(0, 100)
+            }
+            "APERT" -> {
+                seek.max = 100
+                seek.progress = apertureP
             }
         }
         panelLabel.text = labelFor(name, seek.progress)
@@ -1113,6 +1440,7 @@ class MainActivity : AppCompatActivity() {
         "SHUTTER" -> "SHUTTER ${fmtShutter(ssAt(p))}"
         "EV" -> String.format("EV %+.1f", (evMin + p) * evStep)
         "RATIO" -> String.format("CUSTOM  1 : %.2f", 1f / (0.4f + p / 100f * 1.2f))
+        "APERT" -> String.format("APERTURE f/%.1f   (lower f = more blur)", fNumber(p))
         else -> {
             val d = focusMin * p / 100f
             if (d < 0.01f) "FOCUS ∞" else String.format("FOCUS %.2f m", 1f / d)
@@ -1226,6 +1554,40 @@ class MainActivity : AppCompatActivity() {
             "FOC 3" -> { runBracket(0, 3, combineOn); return }
             "FOC 5" -> { runBracket(0, 5, combineOn); return }
         }
+
+        val bokehMode = bokehNames[bokehIndex]
+        if (colorIndex != 0 || bokehMode != "OFF") {
+            if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
+                Toast.makeText(
+                    this, "COLOR and BOKEH need JPEG. Tap FORMAT to switch to JPEG.", Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            if (bokehMode == "DEPTH") {
+                runDepth()
+                return
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val tf = File(cacheDir, "fx_$stamp.jpg")
+            capturing = true
+            showBusy("Capturing...")
+            shootToFile(tf) { ok ->
+                capturing = false
+                if (ok) {
+                    startProcess(
+                        listOf(tf),
+                        if (bokehMode == "RADIAL") 1 else 0,
+                        apertureStrength(),
+                        colorIndex,
+                        stamp
+                    )
+                } else {
+                    hideBusy()
+                }
+            }
+            return
+        }
+
         val format = formatList[formatIndex]
         capturing = true
         showBusy("Processing photo...")
@@ -1234,6 +1596,93 @@ class MainActivity : AppCompatActivity() {
             if (ok) flashDone("Photo saved (${formatName(format)})")
             else hideBusy()
         }
+    }
+
+    private fun runDepth() {
+        if (camera == null) return
+        if (!hasFocus) {
+            Toast.makeText(this, "This phone has no manual focus", Toast.LENGTH_LONG).show()
+            return
+        }
+        val origFocus = manualFocus
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val stops = listOf(1f, 0.5f, 0f).map { it * focusMin }
+        val temps = ArrayList<File>()
+        val handler = Handler(Looper.getMainLooper())
+        var i = 0
+        bracketing = true
+
+        fun restore() {
+            manualFocus = origFocus
+            applyOptions()
+            bracketing = false
+            refreshButtons()
+        }
+
+        fun next() {
+            if (i >= stops.size) {
+                restore()
+                startProcess(temps, 2, apertureStrength(), colorIndex, stamp)
+                return
+            }
+            manualFocus = stops[i]
+            applyOptions()
+            showBusy("Depth shot ${i + 1}/3 - hold still")
+            handler.postDelayed({
+                val tf = File(cacheDir, "fx_${stamp}_$i.jpg")
+                shootToFile(tf) { ok ->
+                    if (ok) {
+                        temps.add(tf)
+                        i++
+                        next()
+                    } else {
+                        restore()
+                        hideBusy()
+                        temps.forEach { it.delete() }
+                    }
+                }
+            }, 900L)
+        }
+
+        next()
+    }
+
+    private fun startProcess(
+        files: List<File>,
+        bokeh: Int,
+        strength: Float,
+        color: Int,
+        stamp: String
+    ) {
+        merging = true
+        showBusy("Processing...")
+        Thread {
+            val msg: String = try {
+                val bmp = Merger.process(files, bokeh, strength, color) { s ->
+                    runOnUiThread { showBusy(s) }
+                }
+                val deg = orientationDegrees(files[0].path)
+                val out = if (deg != 0) {
+                    val m = Matrix()
+                    m.postRotate(deg.toFloat())
+                    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                } else bmp
+                val ok = saveBitmapToGallery(out, "CamMC_FX_$stamp", "Pictures/CamMC")
+                if (ok) "Photo saved: CamMC_FX_$stamp"
+                else "Could not save the processed photo"
+            } catch (t: Throwable) {
+                try {
+                    copyFileToGallery(files[0], "CamMC_$stamp", "Pictures/CamMC")
+                } catch (e: Throwable) {
+                }
+                "Processing failed (${t.javaClass.simpleName}). Original photo saved"
+            }
+            files.forEach { it.delete() }
+            runOnUiThread {
+                merging = false
+                flashDone(msg, 4500L)
+            }
+        }.start()
     }
 
     private fun runBracket(expCount: Int, focCount: Int, merge: Boolean) {
