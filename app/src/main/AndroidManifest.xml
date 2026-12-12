@@ -6,6 +6,7 @@
 
     <application
         android:label="Cam MC"
+        android:largeHeap="true"
         android:theme="@style/Theme.AppCompat.NoActionBar">
         <activity
             android:name=".MainActivity"
