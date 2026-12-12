@@ -52,7 +52,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
@@ -824,9 +826,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var busyText: TextView
     private lateinit var msgView: TextView
     private lateinit var focusRing: View
+    private lateinit var meterMark: View
     private val uiHandler = Handler(Looper.getMainLooper())
     private var doneRunnable: Runnable? = null
     private var msgRunnable: Runnable? = null
+    private var meterRestore: Runnable? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var preview: Preview? = null
     private var imageCapture: ImageCapture? = null
@@ -889,6 +893,11 @@ class MainActivity : AppCompatActivity() {
     private var edgeP = 60
     private var subjU = 0.5f
     private var subjV = 0.5f
+
+    private val meterNames = mutableListOf("MATRIX")
+    private var meterIndex = 0
+    private var meterU = 0.5f
+    private var meterV = 0.5f
 
     private val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
     private var lookIndex = 0
@@ -1047,8 +1056,18 @@ class MainActivity : AppCompatActivity() {
             }
             visibility = View.GONE
         }
+        meterMark = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), Color.parseColor("#FFD54F"))
+            }
+            visibility = View.GONE
+        }
         frame.addView(previewView)
         frame.addView(grid)
+        frame.addView(meterMark, FrameLayout.LayoutParams(10, 10))
         frame.addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
         root.addView(frame, FrameLayout.LayoutParams(10, 10))
         updateFrame()
@@ -1286,6 +1305,8 @@ class MainActivity : AppCompatActivity() {
         else permissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
+    // ---------- tap, focus and metering ----------
+
     private fun onTapPreview(x: Float, y: Float) {
         val vw = previewView.width.toFloat()
         val vh = previewView.height.toFloat()
@@ -1293,17 +1314,106 @@ class MainActivity : AppCompatActivity() {
         subjU = (x / vw).coerceIn(0f, 1f)
         subjV = (y / vh).coerceIn(0f, 1f)
         showFocusRing(x, y)
-        if (manualFocus == null) {
-            try {
-                val pt = previewView.meteringPointFactory.createPoint(x, y)
-                camera?.cameraControl?.startFocusAndMetering(
-                    FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF).build()
-                )
-            } catch (e: Exception) {
-            }
+        val mode = meterNames.getOrNull(meterIndex) ?: "MATRIX"
+        if (mode == "SPOT") {
+            meterU = subjU
+            meterV = subjV
+            updateMeterMark()
         }
+        tapFocusMeter(mode)
         if (bokehNames.getOrNull(bokehIndex) == "DEPTH") {
             say("Subject set. Hold still and press CLICK")
+        }
+    }
+
+    private fun mPoint(u: Float, v: Float, size: Float): MeteringPoint {
+        val vw = previewView.width.toFloat()
+        val vh = previewView.height.toFloat()
+        return if (vw > 0f && vh > 0f) {
+            previewView.meteringPointFactory.createPoint(u * vw, v * vh, size)
+        } else {
+            SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(u, v, size)
+        }
+    }
+
+    private fun tapFocusMeter(mode: String) {
+        val cam = camera ?: return
+        val wantAf = manualFocus == null
+        meterRestore?.let { uiHandler.removeCallbacks(it) }
+        try {
+            val af = mPoint(subjU, subjV, 0.15f)
+            val builder: FocusMeteringAction.Builder? = when (mode) {
+                "CENTER", "SPOT" -> {
+                    val ae = if (mode == "CENTER") mPoint(0.5f, 0.5f, 0.6f)
+                    else mPoint(meterU, meterV, 0.05f)
+                    if (wantAf) {
+                        FocusMeteringAction.Builder(af, FocusMeteringAction.FLAG_AF)
+                            .addPoint(ae, FocusMeteringAction.FLAG_AE)
+                    } else {
+                        FocusMeteringAction.Builder(ae, FocusMeteringAction.FLAG_AE)
+                            .disableAutoCancel()
+                    }
+                }
+                else -> {
+                    if (wantAf) FocusMeteringAction.Builder(af, FocusMeteringAction.FLAG_AF)
+                    else null
+                }
+            }
+            if (builder != null) {
+                cam.cameraControl.startFocusAndMetering(builder.build())
+            }
+            if (wantAf && mode != "MATRIX") {
+                val r = Runnable { updateMeter() }
+                meterRestore = r
+                uiHandler.postDelayed(r, 5400L)
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun updateMeter() {
+        val cam = camera ?: return
+        val mode = meterNames.getOrNull(meterIndex) ?: "MATRIX"
+        try {
+            when (mode) {
+                "CENTER" -> cam.cameraControl.startFocusAndMetering(
+                    FocusMeteringAction.Builder(
+                        mPoint(0.5f, 0.5f, 0.6f), FocusMeteringAction.FLAG_AE
+                    ).disableAutoCancel().build()
+                )
+                "SPOT" -> cam.cameraControl.startFocusAndMetering(
+                    FocusMeteringAction.Builder(
+                        mPoint(meterU, meterV, 0.05f), FocusMeteringAction.FLAG_AE
+                    ).disableAutoCancel().build()
+                )
+                else -> cam.cameraControl.cancelFocusAndMetering()
+            }
+        } catch (e: Exception) {
+        }
+        updateMeterMark()
+    }
+
+    private fun updateMeterMark() {
+        val mode = meterNames.getOrNull(meterIndex) ?: "MATRIX"
+        if (mode == "MATRIX") {
+            meterMark.visibility = View.GONE
+            return
+        }
+        frame.post {
+            val vw = previewView.width
+            val vh = previewView.height
+            if (vw > 0 && vh > 0) {
+                val w = if (mode == "CENTER") (vw * 0.6f).toInt() else dp(30)
+                val h = if (mode == "CENTER") (vh * 0.6f).toInt() else dp(30)
+                val cx = if (mode == "CENTER") vw / 2f else meterU * vw
+                val cy = if (mode == "CENTER") vh / 2f else meterV * vh
+                meterMark.layoutParams = FrameLayout.LayoutParams(w, h).apply {
+                    leftMargin = (cx - w / 2f).toInt()
+                    topMargin = (cy - h / 2f).toInt()
+                }
+                meterMark.alpha = 0.85f
+                meterMark.visibility = View.VISIBLE
+            }
         }
     }
 
@@ -1537,10 +1647,14 @@ class MainActivity : AppCompatActivity() {
         edgeP = 60
         subjU = 0.5f
         subjV = 0.5f
+        meterIndex = 0
+        meterU = 0.5f
+        meterV = 0.5f
         speedIndex = 0
         active = null
         panel.visibility = View.GONE
         applyBwPreview()
+        updateMeterMark()
     }
 
     private fun resetAll(resetZoom: Boolean) {
@@ -1549,6 +1663,7 @@ class MainActivity : AppCompatActivity() {
         resetState()
         speedIndex = speedWas
         applyOptions()
+        updateMeter()
         try {
             camera?.cameraControl?.setExposureCompensationIndex(0)
         } catch (e: Exception) {
@@ -1631,6 +1746,7 @@ class MainActivity : AppCompatActivity() {
             setupControls()
         } else {
             applyOptions()
+            updateMeter()
             try {
                 camera?.cameraControl?.setExposureCompensationIndex(evIndex)
             } catch (e: Exception) {
@@ -1732,6 +1848,20 @@ class MainActivity : AppCompatActivity() {
             evStep = ev.exposureCompensationStep.toFloat()
         }
 
+        meterNames.clear()
+        meterNames.add("MATRIX")
+        try {
+            val probe = FocusMeteringAction.Builder(
+                SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f, 0.3f),
+                FocusMeteringAction.FLAG_AE
+            ).build()
+            if (cam.cameraInfo.isFocusMeteringSupported(probe)) {
+                meterNames.add("CENTER")
+                meterNames.add("SPOT")
+            }
+        } catch (e: Exception) {
+        }
+
         bracketModes.clear()
         bracketModes.add("OFF")
         if (evSupported || hasManual) {
@@ -1773,6 +1903,7 @@ class MainActivity : AppCompatActivity() {
         if (bracket2Index >= bracket2Modes.size) bracket2Index = 0
         if (bokehIndex >= bokehNames.size) bokehIndex = 0
         if (awbIndex >= awbList.size) awbIndex = 0
+        if (meterIndex >= meterNames.size) meterIndex = 0
 
         if (hasManual) {
             addButton("ISO") { select("ISO") }
@@ -1792,6 +1923,20 @@ class MainActivity : AppCompatActivity() {
                     else "AE-C: exposure follows the scene (moving subject)"
                 )
             }
+        }
+        if (meterNames.size > 1) addButton("METER") {
+            meterIndex = (meterIndex + 1) % meterNames.size
+            updateMeter()
+            refreshButtons()
+            val base = when (meterNames[meterIndex]) {
+                "CENTER" -> "CENTER: exposure is weighted to the middle of the frame"
+                "SPOT" -> "SPOT: exposure is read from one small spot. Tap the preview to move it"
+                else -> "MATRIX: the phone meters the whole frame (default)"
+            }
+            val extra = if (manualIso != null && meterIndex != 0)
+                "\nManual ISO/SHUTTER is on, so metering has no effect until you tap RESET"
+            else ""
+            say(base + extra, true)
         }
         if (lookSupported) addButton("LOOK") {
             lookIndex = (lookIndex + 1) % lookNames.size
@@ -1941,6 +2086,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateBottomRow()
         refreshButtons()
+        updateMeterMark()
         ring.refresh()
     }
 
@@ -1961,6 +2107,7 @@ class MainActivity : AppCompatActivity() {
         for ((name, b) in buttons) {
             when (name) {
                 "AE" -> b.text = if (aeLock) "AE-L" else "AE-C"
+                "METER" -> b.text = "METER " + meterNames[meterIndex]
                 "LOOK" -> b.text = "LOOK " + lookNames[lookIndex]
                 "WB" -> b.text = "WB " + awbName(awbList[awbIndex])
                 "CAP" -> b.text = "CAP " + speedNames[speedIndex]
@@ -1980,6 +2127,7 @@ class MainActivity : AppCompatActivity() {
                 "ISO", "SHUTTER" -> manualIso != null
                 "EV" -> evIndex != 0
                 "FOCUS" -> manualFocus != null
+                "METER" -> meterIndex != 0
                 "LOOK" -> lookIndex != 0
                 "WB" -> awbIndex != 0
                 "CAP" -> speedIndex != 0
@@ -2590,80 +2738,4 @@ class MainActivity : AppCompatActivity() {
         ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, folder)
-            }
-        }
-
-    private fun saveBitmapToGallery(bmp: Bitmap, name: String, folder: String): Boolean {
-        val uri = contentResolver.insert(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, galleryValues(name, folder)
-        ) ?: return false
-        val ok = contentResolver.openOutputStream(uri)?.use {
-            bmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
-        } ?: false
-        return ok
-    }
-
-    private fun copyFileToGallery(f: File, name: String, folder: String) {
-        val uri = contentResolver.insert(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, galleryValues(name, folder)
-        ) ?: return
-        contentResolver.openOutputStream(uri)?.use { out ->
-            f.inputStream().use { it.copyTo(out) }
-        }
-    }
-
-    private fun startMerge(
-        files: List<File>,
-        expCount: Int,
-        focCount: Int,
-        label: String,
-        stamp: String
-    ) {
-        merging = true
-        val mono = bwOn
-        showBusy("Merging ${files.size} shots...\nplease wait, this can take up to a minute")
-        Thread {
-            val msg: String = try {
-                val merged0 = when {
-                    expCount > 0 && focCount > 0 -> Merger.combined(files.chunked(expCount))
-                    expCount > 0 -> Merger.hdr(files)
-                    else -> Merger.focusStack(files)
-                }
-                val merged = if (mono) Merger.toMono(merged0) else merged0
-                val deg = orientationDegrees(files[0].path)
-                val out = if (deg != 0) {
-                    val m = Matrix()
-                    m.postRotate(deg.toFloat())
-                    Bitmap.createBitmap(merged, 0, 0, merged.width, merged.height, m, true)
-                } else merged
-                val ok = saveBitmapToGallery(out, "${label}_$stamp", "Pictures/CamMC")
-                if (ok) "Merged photo saved: ${label}_$stamp"
-                else "Could not save the merged photo"
-            } catch (t: Throwable) {
-                val folder = "Pictures/CamMC/${label}_$stamp"
-                try {
-                    files.forEachIndexed { idx, f ->
-                        copyFileToGallery(f, "${label}_${idx + 1}of${files.size}", folder)
-                    }
-                } catch (e: Throwable) {
-                }
-                "Merge failed (${t.javaClass.simpleName}). Original shots saved in $folder"
-            }
-            files.forEach { it.delete() }
-            runOnUiThread {
-                merging = false
-                flashDone(msg, 4500L)
-            }
-        }.start()
-    }
-
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-            takePhoto()
-            return true
-        }
-        return super.onKeyDown(keyCode, event)
-    }
-}
+            if (Build.VERSION.SDK_INT 
