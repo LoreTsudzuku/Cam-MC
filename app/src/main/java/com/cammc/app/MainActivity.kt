@@ -6,23 +6,28 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.media.ExifInterface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Range
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
@@ -36,13 +41,13 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -112,18 +117,12 @@ class ShutterView(context: Context) : View(context) {
             field = value
             invalidate()
         }
-    private var angle = 0f
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.WHITE
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-    }
-    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#EF6C00")
-        strokeCap = Paint.Cap.ROUND
     }
 
     override fun setPressed(pressed: Boolean) {
@@ -138,7 +137,6 @@ class ShutterView(context: Context) : View(context) {
         val r = min(width, height) / 2f
         val sw = r * 0.09f
         ringPaint.strokeWidth = sw
-        arcPaint.strokeWidth = sw * 1.4f
         val outer = r - sw
         canvas.drawCircle(cx, cy, outer, ringPaint)
         val inner = when {
@@ -148,13 +146,77 @@ class ShutterView(context: Context) : View(context) {
         }
         fillPaint.color = if (busy) Color.parseColor("#8A8A8A") else Color.WHITE
         canvas.drawCircle(cx, cy, inner, fillPaint)
-        if (busy) {
-            angle = (angle + 9f) % 360f
-            canvas.drawArc(
-                RectF(cx - outer, cy - outer, cx + outer, cy + outer),
-                angle, 100f, false, arcPaint
-            )
-            postInvalidateOnAnimation()
+    }
+}
+
+class StatusCircle(context: Context) : View(context) {
+    private var state = 0
+    private var label = ""
+    private var angle = 0f
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(150, 255, 255, 255)
+    }
+    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#EF6C00")
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+
+    fun setIdle() {
+        state = 0
+        label = ""
+        invalidate()
+    }
+
+    fun setBusy(text: String) {
+        state = 1
+        label = text
+        invalidate()
+    }
+
+    fun setDone() {
+        state = 2
+        label = ""
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = min(width, height) / 2f
+        val sw = r * 0.09f
+        val rad = r - sw
+        ringPaint.strokeWidth = sw
+        arcPaint.strokeWidth = sw * 1.5f
+        canvas.drawCircle(cx, cy, rad, ringPaint)
+        when (state) {
+            1 -> {
+                angle = (angle + 8f) % 360f
+                canvas.drawArc(
+                    RectF(cx - rad, cy - rad, cx + rad, cy + rad),
+                    angle, 100f, false, arcPaint
+                )
+                if (label.isNotEmpty()) {
+                    textPaint.textSize = rad * 0.52f
+                    textPaint.color = Color.WHITE
+                    val ty = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+                    canvas.drawText(label, cx, ty, textPaint)
+                }
+                postInvalidateOnAnimation()
+            }
+            2 -> {
+                textPaint.textSize = rad * 0.95f
+                textPaint.color = Color.parseColor("#66BB6A")
+                val ty = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+                canvas.drawText("✓", cx, ty, textPaint)
+            }
         }
     }
 }
@@ -273,8 +335,9 @@ class RingScroll(context: Context) : HorizontalScrollView(context) {
 }
 
 object Merger {
-    private const val MAX_SIDE = 2600
     private const val SMALL_SIDE = 1200
+    private const val STRIP_PX = 1_000_000
+    private const val HALO = 18
 
     class Pic(val px: IntArray, val w: Int, val h: Int)
 
@@ -283,6 +346,32 @@ object Merger {
         val smalls: List<Pic>,
         val subject: Int
     )
+
+    private class Src(path: String) {
+        private val dec: BitmapRegionDecoder = BitmapRegionDecoder.newInstance(path, false)!!
+        val w: Int = dec.width
+        val h: Int = dec.height
+
+        fun rows(y0: Int, y1: Int): IntArray {
+            val opts = BitmapFactory.Options()
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888
+            val bmp = dec.decodeRegion(Rect(0, y0, w, y1), opts)
+                ?: throw IllegalStateException("Cannot read image")
+            val px = IntArray(bmp.width * bmp.height)
+            bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            bmp.recycle()
+            return px
+        }
+
+        fun close() {
+            try {
+                dec.recycle()
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun stripRows(w: Int): Int = max(64, STRIP_PX / w)
 
     private fun decodeMax(path: String, maxSide: Int): Pic {
         val bounds = BitmapFactory.Options()
@@ -301,12 +390,6 @@ object Merger {
         bmp.recycle()
         return Pic(px, w, h)
     }
-
-    private fun decode(path: String): Pic = decodeMax(path, MAX_SIDE)
-
-    private fun fileSrc(f: File): () -> Pic = { decode(f.path) }
-
-    private fun picSrc(p: Pic): () -> Pic = { p }
 
     private fun gray(p: Int): Int =
         (((p shr 16) and 255) * 3 + ((p shr 8) and 255) * 6 + (p and 255)) / 10
@@ -348,50 +431,43 @@ object Merger {
         }
     }
 
-    private fun stackOf(srcs: List<() -> Pic>): Pic {
-        val first = srcs[0]()
-        val w = first.w
-        val h = first.h
-        val n = w * h
-        val result = first.px.copyOf()
+    // ---------- strip based merging (full resolution, low memory) ----------
+
+    private fun stackStrip(pics: List<IntArray>, w: Int, rows: Int): IntArray {
+        val n = w * rows
+        val result = pics[0].copyOf()
         val best = FloatArray(n)
         val s = FloatArray(n)
         val t = FloatArray(n)
-        contrast(first.px, w, h, s)
-        boxBlur(s, t, w, h, 3)
+        contrast(pics[0], w, rows, s)
+        boxBlur(s, t, w, rows, 3)
         System.arraycopy(s, 0, best, 0, n)
-        for (k in 1 until srcs.size) {
-            val pic = srcs[k]()
-            if (pic.w != w || pic.h != h) throw IllegalStateException("Size mismatch")
-            contrast(pic.px, w, h, s)
-            boxBlur(s, t, w, h, 3)
+        for (k in 1 until pics.size) {
+            val p = pics[k]
+            contrast(p, w, rows, s)
+            boxBlur(s, t, w, rows, 3)
             for (i in 0 until n) {
                 if (s[i] > best[i]) {
                     best[i] = s[i]
-                    result[i] = pic.px[i]
+                    result[i] = p[i]
                 }
             }
         }
-        return Pic(result, w, h)
+        return result
     }
 
-    private fun hdrOf(srcs: List<() -> Pic>): Pic {
-        val first = srcs[0]()
-        val w = first.w
-        val h = first.h
-        val n = w * h
+    private fun hdrStrip(pics: List<IntArray>, w: Int, rows: Int): IntArray {
+        val n = w * rows
         val accR = FloatArray(n)
         val accG = FloatArray(n)
         val accB = FloatArray(n)
         val accW = FloatArray(n)
         val wt = FloatArray(n)
         val t = FloatArray(n)
-        for (k in srcs.indices) {
-            val pic = if (k == 0) first else srcs[k]()
-            if (pic.w != w || pic.h != h) throw IllegalStateException("Size mismatch")
-            contrast(pic.px, w, h, wt)
+        for (pic in pics) {
+            contrast(pic, w, rows, wt)
             for (i in 0 until n) {
-                val p = pic.px[i]
+                val p = pic[i]
                 val r = (p shr 16) and 255
                 val g = (p shr 8) and 255
                 val b = p and 255
@@ -399,9 +475,9 @@ object Merger {
                 val d = lum - 0.5f
                 wt[i] = exp(-(d * d) / 0.08f) * (0.1f + min(1f, wt[i] / 48f))
             }
-            boxBlur(wt, t, w, h, 8)
+            boxBlur(wt, t, w, rows, 8)
             for (i in 0 until n) {
-                val p = pic.px[i]
+                val p = pic[i]
                 val wi = wt[i] + 1e-6f
                 accR[i] += wi * ((p shr 16) and 255)
                 accG[i] += wi * ((p shr 8) and 255)
@@ -416,27 +492,8 @@ object Merger {
             val b = (accB[i] / accW[i]).toInt().coerceIn(0, 255)
             out[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
         }
-        return Pic(out, w, h)
+        return out
     }
-
-    private fun toBitmap(p: Pic): Bitmap =
-        Bitmap.createBitmap(p.px, p.w, p.h, Bitmap.Config.ARGB_8888)
-
-    fun focusStack(files: List<File>): Bitmap =
-        toBitmap(stackOf(files.map { fileSrc(it) }))
-
-    fun hdr(files: List<File>): Bitmap =
-        toBitmap(hdrOf(files.map { fileSrc(it) }))
-
-    fun combined(groups: List<List<File>>): Bitmap {
-        val perFocus = ArrayList<Pic>()
-        for (g in groups) {
-            perFocus.add(hdrOf(g.map { fileSrc(it) }))
-        }
-        return toBitmap(stackOf(perFocus.map { picSrc(it) }))
-    }
-
-    // ---------- black and white ----------
 
     private fun monoInPlace(px: IntArray) {
         for (i in px.indices) {
@@ -446,16 +503,94 @@ object Merger {
         }
     }
 
-    fun toMono(b: Bitmap): Bitmap {
-        val w = b.width
-        val h = b.height
-        val px = IntArray(w * h)
-        b.getPixels(px, 0, w, 0, 0, w, h)
-        monoInPlace(px)
-        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    private fun colorize(px: IntArray, w: Int, h: Int, level: Int) {
+        val sat = if (level == 1) 0.90f else 0.80f
+        val skin = if (level == 1) 0.95f else 0.88f
+        val amt = if (level == 1) 0.45f else 0.70f
+        val n = w * h
+        val yb = FloatArray(n)
+        for (i in 0 until n) {
+            val p = px[i]
+            yb[i] = ((p shr 16) and 255) * 0.299f + ((p shr 8) and 255) * 0.587f +
+                (p and 255) * 0.114f
+        }
+        val t = FloatArray(n)
+        boxBlur(yb, t, w, h, 2)
+        for (i in 0 until n) {
+            val p = px[i]
+            var r = ((p shr 16) and 255).toFloat()
+            var g = ((p shr 8) and 255).toFloat()
+            var b = (p and 255).toFloat()
+            val y0 = r * 0.299f + g * 0.587f + b * 0.114f
+            val d = (y0 - yb[i]) * amt
+            r += d
+            g += d
+            b += d
+            val y1 = y0 + d
+            var s = sat
+            if (r >= g && g >= b && r > b + 1f) {
+                val hue = 60f * (g - b) / (r - b)
+                if (hue < 60f) {
+                    val wgt = if (hue <= 40f) 1f else (60f - hue) / 20f
+                    s *= 1f - (1f - skin) * wgt
+                }
+            }
+            r = (y1 + (r - y1) * s).coerceIn(0f, 255f)
+            g = (y1 + (g - y1) * s).coerceIn(0f, 255f)
+            b = (y1 + (b - y1) * s).coerceIn(0f, 255f)
+            px[i] = (255 shl 24) or (r.toInt() shl 16) or (g.toInt() shl 8) or b.toInt()
+        }
     }
 
-    // ---------- bokeh + color pipeline ----------
+    private fun finishPx(px: IntArray, w: Int, rows: Int, color: Int, mono: Boolean) {
+        if (color != 0) colorize(px, w, rows, color)
+        if (mono) monoInPlace(px)
+    }
+
+    fun merge(
+        groups: List<List<File>>,
+        color: Int,
+        mono: Boolean,
+        progress: (String) -> Unit
+    ): Bitmap {
+        val srcs = HashMap<String, Src>()
+        try {
+            for (g in groups) {
+                for (f in g) srcs[f.path] = Src(f.path)
+            }
+            val first = srcs[groups[0][0].path]!!
+            val w = first.w
+            val h = first.h
+            for (s in srcs.values) {
+                if (s.w != w || s.h != h) throw IllegalStateException("Size mismatch")
+            }
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val sr = stripRows(w)
+            var y0 = 0
+            while (y0 < h) {
+                val y1 = min(h, y0 + sr)
+                val ey0 = max(0, y0 - HALO)
+                val ey1 = min(h, y1 + HALO)
+                val rows = ey1 - ey0
+                val perGroup = ArrayList<IntArray>()
+                for (g in groups) {
+                    val pics = ArrayList<IntArray>()
+                    for (f in g) pics.add(srcs[f.path]!!.rows(ey0, ey1))
+                    perGroup.add(if (pics.size > 1) hdrStrip(pics, w, rows) else pics[0])
+                }
+                val px = if (perGroup.size > 1) stackStrip(perGroup, w, rows) else perGroup[0]
+                finishPx(px, w, rows, color, mono)
+                out.setPixels(px, (y0 - ey0) * w, w, 0, y0, w, y1 - y0)
+                progress("${y1 * 100 / h}%")
+                y0 = y1
+            }
+            return out
+        } finally {
+            for (s in srcs.values) s.close()
+        }
+    }
+
+    // ---------- bokeh ----------
 
     private fun radialMask(w: Int, h: Int): FloatArray {
         val m = FloatArray(w * h)
@@ -653,10 +788,17 @@ object Merger {
     private fun bil(c00: Int, c10: Int, c01: Int, c11: Int, fx: Float, fy: Float): Float =
         (c00 * (1f - fx) + c10 * fx) * (1f - fy) + (c01 * (1f - fx) + c11 * fx) * fy
 
-    private fun composite(sharp: Pic, blur: IntArray, bw: Int, bh: Int, m: FloatArray): IntArray {
-        val w = sharp.w
-        val h = sharp.h
-        val out = IntArray(w * h)
+    private fun compositeStrip(
+        px: IntArray,
+        w: Int,
+        rows: Int,
+        y0: Int,
+        fullH: Int,
+        blur: IntArray,
+        bw: Int,
+        bh: Int,
+        m: FloatArray
+    ) {
         val xi0 = IntArray(w)
         val xi1 = IntArray(w)
         val xt = FloatArray(w)
@@ -667,8 +809,9 @@ object Merger {
             xi1[x] = min(a + 1, bw - 1)
             xt[x] = fx - a
         }
-        for (y in 0 until h) {
-            val fy = if (h > 1) y * (bh - 1f) / (h - 1f) else 0f
+        for (r in 0 until rows) {
+            val y = y0 + r
+            val fy = if (fullH > 1) y * (bh - 1f) / (fullH - 1f) else 0f
             val ya = fy.toInt().coerceIn(0, bh - 1)
             val yb = min(ya + 1, bh - 1)
             val ty = fy - ya
@@ -684,11 +827,8 @@ object Merger {
                 val mb = m[b0] * (1f - fx) + m[b1] * fx
                 val mm = mt * (1f - ty) + mb * ty
                 val al = (mm * 1.6f).coerceIn(0f, 1f)
-                val sp = sharp.px[y * w + x]
-                if (al <= 0.003f) {
-                    out[y * w + x] = sp
-                    continue
-                }
+                if (al <= 0.003f) continue
+                val sp = px[r * w + x]
                 val p00 = blur[a0]
                 val p10 = blur[a1]
                 val p01 = blur[b0]
@@ -701,51 +841,11 @@ object Merger {
                 val sr = (sp shr 16) and 255
                 val sg = (sp shr 8) and 255
                 val sb = sp and 255
-                val r = (sr * (1f - al) + br * al).toInt().coerceIn(0, 255)
-                val g = (sg * (1f - al) + bg * al).toInt().coerceIn(0, 255)
-                val b = (sb * (1f - al) + bb * al).toInt().coerceIn(0, 255)
-                out[y * w + x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+                val rr = (sr * (1f - al) + br * al).toInt().coerceIn(0, 255)
+                val gg = (sg * (1f - al) + bg * al).toInt().coerceIn(0, 255)
+                val bl = (sb * (1f - al) + bb * al).toInt().coerceIn(0, 255)
+                px[r * w + x] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bl
             }
-        }
-        return out
-    }
-
-    private fun colorize(px: IntArray, w: Int, h: Int, level: Int) {
-        val sat = if (level == 1) 0.90f else 0.80f
-        val skin = if (level == 1) 0.95f else 0.88f
-        val amt = if (level == 1) 0.45f else 0.70f
-        val n = w * h
-        val yb = FloatArray(n)
-        for (i in 0 until n) {
-            val p = px[i]
-            yb[i] = ((p shr 16) and 255) * 0.299f + ((p shr 8) and 255) * 0.587f +
-                (p and 255) * 0.114f
-        }
-        val t = FloatArray(n)
-        boxBlur(yb, t, w, h, 2)
-        for (i in 0 until n) {
-            val p = px[i]
-            var r = ((p shr 16) and 255).toFloat()
-            var g = ((p shr 8) and 255).toFloat()
-            var b = (p and 255).toFloat()
-            val y0 = r * 0.299f + g * 0.587f + b * 0.114f
-            val d = (y0 - yb[i]) * amt
-            r += d
-            g += d
-            b += d
-            val y1 = y0 + d
-            var s = sat
-            if (r >= g && g >= b && r > b + 1f) {
-                val hue = 60f * (g - b) / (r - b)
-                if (hue < 60f) {
-                    val wgt = if (hue <= 40f) 1f else (60f - hue) / 20f
-                    s *= 1f - (1f - skin) * wgt
-                }
-            }
-            r = (y1 + (r - y1) * s).coerceIn(0f, 255f)
-            g = (y1 + (g - y1) * s).coerceIn(0f, 255f)
-            b = (y1 + (b - y1) * s).coerceIn(0f, 255f)
-            px[i] = (255 shl 24) or (r.toInt() shl 16) or (g.toInt() shl 8) or b.toInt()
         }
     }
 
@@ -760,40 +860,56 @@ object Merger {
         edge: Float,
         progress: (String) -> Unit
     ): Bitmap {
-        var baseFile = files[0]
-        var small: Pic? = null
-        var mask: FloatArray? = null
+        var baseFile: File = files[0]
+        var smallPic: Pic? = null
+        var maskArr: FloatArray? = null
         if (bokeh == 2) {
-            progress("Building depth map...")
+            progress("...")
             val d = depthMask(files, sx, sy, edge)
             baseFile = files[d.subject]
-            small = d.smalls[d.subject]
-            mask = d.m
+            smallPic = d.smalls[d.subject]
+            maskArr = d.m
         } else if (bokeh == 1) {
-            small = decodeMax(files[0].path, SMALL_SIDE)
-            mask = radialMask(small.w, small.h)
+            val sp = decodeMax(files[0].path, SMALL_SIDE)
+            smallPic = sp
+            maskArr = radialMask(sp.w, sp.h)
         }
-        progress("Decoding photo...")
-        val s = decodeMax(baseFile.path, MAX_SIDE)
-        var px = s.px
+        val small = smallPic
+        val mask = maskArr
+        var blurred: IntArray? = null
         if (small != null && mask != null) {
             val rMax = maxOf(small.w, small.h) * 0.06f * strength
             if (rMax >= 1.2f) {
-                progress("Rendering bokeh discs...")
-                val blurred = bokehBlur(small, mask, rMax)
-                progress("Blending...")
-                px = composite(s, blurred, small.w, small.h, mask)
+                progress("...")
+                blurred = bokehBlur(small, mask, rMax)
             }
         }
-        if (color != 0) {
-            progress("Adjusting colors...")
-            colorize(px, s.w, s.h, color)
+        val blur = blurred
+        val src = Src(baseFile.path)
+        try {
+            val w = src.w
+            val h = src.h
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val sr = stripRows(w)
+            var y0 = 0
+            while (y0 < h) {
+                val y1 = min(h, y0 + sr)
+                val ey0 = max(0, y0 - HALO)
+                val ey1 = min(h, y1 + HALO)
+                val rows = ey1 - ey0
+                val px = src.rows(ey0, ey1)
+                if (blur != null && small != null && mask != null) {
+                    compositeStrip(px, w, rows, ey0, h, blur, small.w, small.h, mask)
+                }
+                finishPx(px, w, rows, color, mono)
+                out.setPixels(px, (y0 - ey0) * w, w, 0, y0, w, y1 - y0)
+                progress("${y1 * 100 / h}%")
+                y0 = y1
+            }
+            return out
+        } finally {
+            src.close()
         }
-        if (mono) {
-            progress("Converting to black and white...")
-            monoInPlace(px)
-        }
-        return Bitmap.createBitmap(px, s.w, s.h, Bitmap.Config.ARGB_8888)
     }
 }
 
@@ -807,6 +923,7 @@ class MainActivity : AppCompatActivity() {
         val label: String
     )
 
+    private lateinit var rootView: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var frame: FrameLayout
     private lateinit var grid: GridView
@@ -816,17 +933,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var panelLabel: TextView
     private lateinit var seek: SeekBar
     private lateinit var shutterBtn: ShutterView
+    private lateinit var statusCircle: StatusCircle
     private lateinit var bwBtn: Button
     private lateinit var zoomBtn: Button
     private lateinit var resetBtn: Button
     private lateinit var lensBox: LinearLayout
     private val lensBtns = mutableListOf<Button>()
-    private lateinit var busyBox: LinearLayout
-    private lateinit var busyBar: ProgressBar
-    private lateinit var busyText: TextView
     private lateinit var msgView: TextView
     private lateinit var focusRing: View
     private lateinit var meterMark: View
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private lateinit var tapDetector: GestureDetector
     private val uiHandler = Handler(Looper.getMainLooper())
     private var doneRunnable: Runnable? = null
     private var msgRunnable: Runnable? = null
@@ -839,6 +956,7 @@ class MainActivity : AppCompatActivity() {
     private var currentSelector: CameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
     private var lensOpts: List<LensOpt> = emptyList()
     private var lensIndex = 0
+    private var previewCompat = false
 
     private val buttons = mutableMapOf<String, Button>()
     private var active: String? = null
@@ -898,6 +1016,12 @@ class MainActivity : AppCompatActivity() {
     private var meterIndex = 0
     private var meterU = 0.5f
     private var meterV = 0.5f
+    private var hwMeter = false
+    private var meterOffset = 0
+    private var meterLoopOn = false
+
+    private var hiRes = false
+    private var hiResSupported = false
 
     private val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
     private var lookIndex = 0
@@ -989,11 +1113,35 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
 
+    private fun positionMsg() {
+        val rootH = rootView.height
+        if (rootH == 0) return
+        msgView.measure(
+            View.MeasureSpec.makeMeasureSpec(
+                resources.displayMetrics.widthPixels - dp(24), View.MeasureSpec.AT_MOST
+            ),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val h = msgView.measuredHeight
+        val fh = frame.layoutParams?.height ?: 0
+        val desired = dp(56) + fh + dp(6)
+        val limit = rootH - dp(176) - h
+        val top = if (desired <= limit) desired else max(dp(60), limit)
+        msgView.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = top
+        }
+    }
+
     private fun say(text: String, slow: Boolean = false) {
-        if (!::msgView.isInitialized) return
+        if (!::msgView.isInitialized || !::rootView.isInitialized) return
         msgRunnable?.let { uiHandler.removeCallbacks(it) }
         msgView.animate().cancel()
         msgView.text = text
+        positionMsg()
         msgView.alpha = 0f
         msgView.visibility = View.VISIBLE
         msgView.animate().alpha(1f).setDuration(150).start()
@@ -1006,47 +1154,91 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(r, if (slow) 3800L else 2200L)
     }
 
-    // ---------- progress overlay ----------
+    // ---------- progress circle ----------
 
-    private fun showBusy(text: String) {
+    private fun showBusy(label: String = "") {
         doneRunnable?.let { uiHandler.removeCallbacks(it) }
-        busyBar.visibility = View.VISIBLE
-        busyText.text = text
-        busyBox.visibility = View.VISIBLE
+        statusCircle.setBusy(label)
         shutterBtn.isEnabled = false
         shutterBtn.busy = true
     }
 
     private fun hideBusy() {
         doneRunnable?.let { uiHandler.removeCallbacks(it) }
-        busyBox.visibility = View.GONE
+        statusCircle.setIdle()
         shutterBtn.isEnabled = true
         shutterBtn.busy = false
     }
 
-    private fun flashDone(text: String, ms: Long = 1800L) {
+    private fun finishOk() {
         doneRunnable?.let { uiHandler.removeCallbacks(it) }
-        busyBar.visibility = View.GONE
-        busyText.text = "✓ $text"
-        busyBox.visibility = View.VISIBLE
+        statusCircle.setDone()
         shutterBtn.isEnabled = true
         shutterBtn.busy = false
-        val r = Runnable { busyBox.visibility = View.GONE }
+        val r = Runnable { statusCircle.setIdle() }
         doneRunnable = r
-        uiHandler.postDelayed(r, ms)
+        uiHandler.postDelayed(r, 1600L)
+    }
+
+    private fun finishFail(msg: String) {
+        hideBusy()
+        say(msg, true)
+    }
+
+    // ---------- preview view ----------
+
+    private fun makePreviewView(compat: Boolean): PreviewView {
+        val pv = PreviewView(this)
+        pv.scaleType = PreviewView.ScaleType.FILL_CENTER
+        pv.implementationMode =
+            if (compat) PreviewView.ImplementationMode.COMPATIBLE
+            else PreviewView.ImplementationMode.PERFORMANCE
+        pv.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            tapDetector.onTouchEvent(event)
+            true
+        }
+        return pv
+    }
+
+    private fun swapPreview(compat: Boolean) {
+        val old = previewView
+        val nv = makePreviewView(compat)
+        frame.addView(nv, 0)
+        frame.removeView(old)
+        previewView = nv
+        previewCompat = compat
+        preview?.setSurfaceProvider(nv.surfaceProvider)
+        applyBwPreview()
+    }
+
+    private fun syncPreviewMode() {
+        if (!::previewView.isInitialized || !::frame.isInitialized) return
+        if (previewCompat != bwOn) swapPreview(bwOn) else applyBwPreview()
+    }
+
+    private fun applyBwPreview() {
+        if (!::previewView.isInitialized) return
+        if (bwOn && previewCompat) {
+            val cm = ColorMatrix()
+            cm.setSaturation(0f)
+            val p = Paint()
+            p.colorFilter = ColorMatrixColorFilter(cm)
+            previewView.setLayerType(View.LAYER_TYPE_HARDWARE, p)
+        } else {
+            previewView.setLayerType(View.LAYER_TYPE_NONE, null)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val root = FrameLayout(this)
+        rootView = root
         root.setBackgroundColor(Color.BLACK)
 
         frame = FrameLayout(this)
-        previewView = PreviewView(this).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        }
+        previewView = makePreviewView(false)
         grid = GridView(this)
         focusRing = View(this).apply {
             background = GradientDrawable().apply {
@@ -1080,6 +1272,16 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(dp(72), dp(72)).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 bottomMargin = dp(34)
+            }
+        )
+
+        statusCircle = StatusCircle(this)
+        root.addView(
+            statusCircle,
+            FrameLayout.LayoutParams(dp(54), dp(54)).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                bottomMargin = dp(43)
+                marginStart = dp(24)
             }
         )
 
@@ -1194,32 +1396,9 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(184)
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = dp(500)
             }
-        )
-
-        busyBar = ProgressBar(this)
-        busyText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(dp(12), 0, 0, 0)
-        }
-        busyBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = bg("#D2000000", false, 16)
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-            visibility = View.GONE
-            addView(busyBar, LinearLayout.LayoutParams(dp(28), dp(28)))
-            addView(busyText)
-        }
-        root.addView(
-            busyBox,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply { gravity = Gravity.CENTER }
         )
         setContentView(root)
 
@@ -1241,10 +1420,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     "EV" -> {
                         evIndex = evMin + p
-                        try {
-                            camera?.cameraControl?.setExposureCompensationIndex(evIndex)
-                        } catch (e: Exception) {
-                        }
+                        applyEv()
                     }
                     "FOCUS" -> {
                         manualFocus = focusMin * p / 100f
@@ -1273,7 +1449,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        val scaleDetector = ScaleGestureDetector(this,
+        scaleDetector = ScaleGestureDetector(this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     val cam = camera ?: return true
@@ -1286,23 +1462,28 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
             })
-        val tapDetector = GestureDetector(this,
+        tapDetector = GestureDetector(this,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
                     if (!scaleDetector.isInProgress) onTapPreview(e.x, e.y)
                     return true
                 }
             })
-        previewView.setOnTouchListener { _, event ->
-            scaleDetector.onTouchEvent(event)
-            tapDetector.onTouchEvent(event)
-            true
-        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) startCamera()
         else permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopMeterLoop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!hwMeter && meterIndex != 0 && meterNames.size > 1) startMeterLoop()
     }
 
     // ---------- tap, focus and metering ----------
@@ -1339,12 +1520,13 @@ class MainActivity : AppCompatActivity() {
     private fun tapFocusMeter(mode: String) {
         val cam = camera ?: return
         val wantAf = manualFocus == null
+        val effMode = if (hwMeter) mode else "MATRIX"
         meterRestore?.let { uiHandler.removeCallbacks(it) }
         try {
             val af = mPoint(subjU, subjV, 0.15f)
-            val builder: FocusMeteringAction.Builder? = when (mode) {
+            val builder: FocusMeteringAction.Builder? = when (effMode) {
                 "CENTER", "SPOT" -> {
-                    val ae = if (mode == "CENTER") mPoint(0.5f, 0.5f, 0.6f)
+                    val ae = if (effMode == "CENTER") mPoint(0.5f, 0.5f, 0.6f)
                     else mPoint(meterU, meterV, 0.05f)
                     if (wantAf) {
                         FocusMeteringAction.Builder(af, FocusMeteringAction.FLAG_AF)
@@ -1362,8 +1544,8 @@ class MainActivity : AppCompatActivity() {
             if (builder != null) {
                 cam.cameraControl.startFocusAndMetering(builder.build())
             }
-            if (wantAf && mode != "MATRIX") {
-                val r = Runnable { updateMeter() }
+            if (wantAf && effMode != "MATRIX") {
+                val r = Runnable { applyHwMeter() }
                 meterRestore = r
                 uiHandler.postDelayed(r, 5400L)
             }
@@ -1371,7 +1553,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateMeter() {
+    private fun applyHwMeter() {
+        if (!hwMeter) return
         val cam = camera ?: return
         val mode = meterNames.getOrNull(meterIndex) ?: "MATRIX"
         try {
@@ -1390,7 +1573,110 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (e: Exception) {
         }
+    }
+
+    private fun updateMeter() {
+        meterOffset = 0
+        applyEv()
+        applyHwMeter()
         updateMeterMark()
+    }
+
+    private fun applyEv() {
+        val cam = camera ?: return
+        if (!evSupported) return
+        val idx = (evIndex + meterOffset).coerceIn(evMin, evMax)
+        try {
+            cam.cameraControl.setExposureCompensationIndex(idx)
+        } catch (e: Exception) {
+        }
+    }
+
+    private val meterTick = object : Runnable {
+        override fun run() {
+            if (!meterLoopOn) return
+            try {
+                doSoftMeter()
+            } catch (e: Exception) {
+            }
+            if (meterLoopOn) uiHandler.postDelayed(this, 600L)
+        }
+    }
+
+    private fun startMeterLoop() {
+        if (meterLoopOn) return
+        meterLoopOn = true
+        uiHandler.postDelayed(meterTick, 600L)
+    }
+
+    private fun stopMeterLoop() {
+        meterLoopOn = false
+        uiHandler.removeCallbacks(meterTick)
+    }
+
+    private fun lumaOf(p: Int): Float =
+        ((p shr 16) and 255) * 0.299f + ((p shr 8) and 255) * 0.587f + (p and 255) * 0.114f
+
+    private fun regionLuma(bmp: Bitmap, mode: String): Float {
+        val bw = bmp.width
+        val bh = bmp.height
+        if (bw < 8 || bh < 8) return -1f
+        var sum = 0.0
+        var wsum = 0.0
+        if (mode == "CENTER") {
+            val n = 24
+            for (j in 0 until n) {
+                for (i in 0 until n) {
+                    val u = (i + 0.5f) / n
+                    val v = (j + 0.5f) / n
+                    val dx = u - 0.5f
+                    val dy = v - 0.5f
+                    val wgt = Math.exp(-((dx * dx + dy * dy) / 0.08).toDouble())
+                    val p = bmp.getPixel((u * (bw - 1)).toInt(), (v * (bh - 1)).toInt())
+                    sum += wgt * lumaOf(p)
+                    wsum += wgt
+                }
+            }
+        } else {
+            val half = 0.035f * min(bw, bh)
+            val cx = meterU * (bw - 1)
+            val cy = meterV * (bh - 1)
+            for (j in 0 until 7) {
+                for (i in 0 until 7) {
+                    val x = (cx + (i - 3) * half / 3f).toInt().coerceIn(0, bw - 1)
+                    val y = (cy + (j - 3) * half / 3f).toInt().coerceIn(0, bh - 1)
+                    sum += lumaOf(bmp.getPixel(x, y))
+                    wsum += 1.0
+                }
+            }
+        }
+        return if (wsum > 0.0) (sum / wsum).toFloat() else -1f
+    }
+
+    private fun doSoftMeter() {
+        val mode = meterNames.getOrNull(meterIndex) ?: return
+        if (mode == "MATRIX" || hwMeter) return
+        if (!evSupported || manualIso != null || aeLock) return
+        if (bracketing || capturing || merging) return
+        val pv = previewView
+        if (pv.width == 0 || pv.height == 0) return
+        val bmp = pv.bitmap ?: return
+        val lum = regionLuma(bmp, mode)
+        bmp.recycle()
+        if (lum < 0f) return
+        val userStops = evIndex * evStep
+        val target = (118.0 * Math.pow(2.0, (userStops / 2.2f).toDouble()))
+            .toFloat().coerceIn(30f, 225f)
+        val errStops = (2.2 * Math.log((target / max(lum, 1f)).toDouble()) / Math.log(2.0)).toFloat()
+        if (abs(errStops) < 0.12f) return
+        val step = errStops * 0.6f / evStep
+        var delta = Math.round(step).coerceIn(-3, 3)
+        if (delta == 0 && abs(errStops) > 0.2f) delta = if (errStops > 0f) 1 else -1
+        if (delta == 0) return
+        val newOff = (meterOffset + delta).coerceIn(evMin - evIndex, evMax - evIndex)
+        if (newOff == meterOffset) return
+        meterOffset = newOff
+        applyEv()
     }
 
     private fun updateMeterMark() {
@@ -1551,6 +1837,7 @@ class MainActivity : AppCompatActivity() {
         currentSelector = selectorFor(o)
         resetState()
         refreshFormats(provider)
+        buildPreview()
         buildImageCapture()
         controlsReady = false
         bindCamera()
@@ -1566,24 +1853,12 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- bottom row: B&W, zoom, reset ----------
 
-    private fun applyBwPreview() {
-        if (bwOn) {
-            val cm = ColorMatrix()
-            cm.setSaturation(0f)
-            val p = Paint()
-            p.colorFilter = ColorMatrixColorFilter(cm)
-            previewView.setLayerType(View.LAYER_TYPE_HARDWARE, p)
-        } else {
-            previewView.setLayerType(View.LAYER_TYPE_NONE, null)
-        }
-    }
-
     private fun toggleBw() {
         bwOn = !bwOn
-        applyBwPreview()
+        syncPreviewMode()
         refreshButtons()
         say(
-            if (bwOn) "B&W ON: JPEG photos are saved in black and white (~5 MP). DNG stays in color."
+            if (bwOn) "B&W ON: JPEG photos are saved in black and white. DNG stays in color."
             else "B&W OFF",
             true
         )
@@ -1648,12 +1923,14 @@ class MainActivity : AppCompatActivity() {
         subjU = 0.5f
         subjV = 0.5f
         meterIndex = 0
+        meterOffset = 0
         meterU = 0.5f
         meterV = 0.5f
         speedIndex = 0
         active = null
         panel.visibility = View.GONE
-        applyBwPreview()
+        stopMeterLoop()
+        syncPreviewMode()
         updateMeterMark()
     }
 
@@ -1664,10 +1941,6 @@ class MainActivity : AppCompatActivity() {
         speedIndex = speedWas
         applyOptions()
         updateMeter()
-        try {
-            camera?.cameraControl?.setExposureCompensationIndex(0)
-        } catch (e: Exception) {
-        }
         if (resetZoom) {
             try {
                 val base = lensOpts.getOrNull(lensIndex)?.zoom ?: 1f
@@ -1682,24 +1955,56 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- camera ----------
 
+    private fun pickFpsRange(provider: ProcessCameraProvider): Range<Int>? = try {
+        val info = Camera2CameraInfo.from(provider.getCameraInfo(currentSelector))
+        val ranges = info.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+        )
+        var best: Range<Int>? = null
+        if (ranges != null) {
+            for (r in ranges) {
+                if (r.upper < 30) continue
+                val cur = best
+                if (cur == null ||
+                    abs(r.lower - 24) < abs(cur.lower - 24) ||
+                    (abs(r.lower - 24) == abs(cur.lower - 24) && r.upper > cur.upper)
+                ) {
+                    best = r
+                }
+            }
+        }
+        best
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun buildPreview() {
+        val provider = cameraProvider ?: return
+        val b = Preview.Builder().setResolutionSelector(
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .build()
+        )
+        val fps = pickFpsRange(provider)
+        if (fps != null) {
+            try {
+                Camera2Interop.Extender(b)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+            } catch (e: Exception) {
+            }
+        }
+        preview = b.build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+    }
+
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
             cameraProvider = provider
-
-            val aspect = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
-            val previewSelector = ResolutionSelector.Builder()
-                .setAspectRatioStrategy(aspect)
-                .build()
-            preview = Preview.Builder()
-                .setResolutionSelector(previewSelector)
-                .build()
-                .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
             scanLenses(provider)
             formatIndex = 0
             refreshFormats(provider)
+            buildPreview()
             buildImageCapture()
             bindCamera()
         }, ContextCompat.getMainExecutor(this))
@@ -1709,16 +2014,20 @@ class MainActivity : AppCompatActivity() {
         val format = formatList[formatIndex]
         val builder = ImageCapture.Builder().setOutputFormat(format)
         if (format == ImageCapture.OUTPUT_FORMAT_JPEG) {
-            val captureSelector = ResolutionSelector.Builder()
+            val sel = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-                .build()
+            if (hiRes) {
+                sel.setAllowedResolutionMode(
+                    ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+                )
+            }
             val mode = when (speedNames[speedIndex]) {
                 "FAST" -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                 "ZSL" -> ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
                 else -> ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
             }
-            builder.setResolutionSelector(captureSelector)
+            builder.setResolutionSelector(sel.build())
                 .setCaptureMode(mode)
                 .setJpegQuality(100)
         }
@@ -1739,18 +2048,27 @@ class MainActivity : AppCompatActivity() {
             .addUseCase(p)
             .addUseCase(ic)
             .build()
-        provider.unbindAll()
-        camera = provider.bindToLifecycle(this, currentSelector, group)
+        try {
+            provider.unbindAll()
+            camera = provider.bindToLifecycle(this, currentSelector, group)
+        } catch (e: Exception) {
+            if (hiRes) {
+                hiRes = false
+                buildImageCapture()
+                say("HI-RES is not supported with this setup", true)
+                refreshButtons()
+                bindCamera()
+            } else {
+                say("Camera error: ${e.message}", true)
+            }
+            return
+        }
         if (!controlsReady) {
             controlsReady = true
             setupControls()
         } else {
             applyOptions()
             updateMeter()
-            try {
-                camera?.cameraControl?.setExposureCompensationIndex(evIndex)
-            } catch (e: Exception) {
-            }
         }
     }
 
@@ -1767,6 +2085,7 @@ class MainActivity : AppCompatActivity() {
         evSupported = false
         hasAeLock = false
         lookSupported = false
+        hiResSupported = false
         edgeModes = IntArray(0)
         nrModes = IntArray(0)
         toneModes = IntArray(0)
@@ -1828,6 +2147,18 @@ class MainActivity : AppCompatActivity() {
             for (m in presets) {
                 if (awbAvail.contains(m)) awbList.add(m)
             }
+
+            val map = info.getCameraCharacteristic(
+                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+            )
+            val hi = map?.getHighResolutionOutputSizes(ImageFormat.JPEG)
+            var hiOk = hi != null && hi.isNotEmpty()
+            if (!hiOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                hiOk = info.getCameraCharacteristic(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION
+                ) != null
+            }
+            hiResSupported = hiOk
         } catch (e: Exception) {
         }
 
@@ -1848,18 +2179,20 @@ class MainActivity : AppCompatActivity() {
             evStep = ev.exposureCompensationStep.toFloat()
         }
 
-        meterNames.clear()
-        meterNames.add("MATRIX")
+        hwMeter = false
         try {
             val probe = FocusMeteringAction.Builder(
                 SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f, 0.3f),
                 FocusMeteringAction.FLAG_AE
             ).build()
-            if (cam.cameraInfo.isFocusMeteringSupported(probe)) {
-                meterNames.add("CENTER")
-                meterNames.add("SPOT")
-            }
+            if (cam.cameraInfo.isFocusMeteringSupported(probe)) hwMeter = true
         } catch (e: Exception) {
+        }
+        meterNames.clear()
+        meterNames.add("MATRIX")
+        if (hwMeter || evSupported) {
+            meterNames.add("CENTER")
+            meterNames.add("SPOT")
         }
 
         bracketModes.clear()
@@ -1927,10 +2260,14 @@ class MainActivity : AppCompatActivity() {
         if (meterNames.size > 1) addButton("METER") {
             meterIndex = (meterIndex + 1) % meterNames.size
             updateMeter()
+            if (!hwMeter) {
+                if (meterIndex != 0) startMeterLoop() else stopMeterLoop()
+            }
             refreshButtons()
+            val how = if (hwMeter) "" else " (software metering)"
             val base = when (meterNames[meterIndex]) {
-                "CENTER" -> "CENTER: exposure is weighted to the middle of the frame"
-                "SPOT" -> "SPOT: exposure is read from one small spot. Tap the preview to move it"
+                "CENTER" -> "CENTER: exposure is weighted to the middle of the frame$how"
+                "SPOT" -> "SPOT: exposure is read from one small spot$how. Tap the preview to move it"
                 else -> "MATRIX: the phone meters the whole frame (default)"
             }
             val extra = if (manualIso != null && meterIndex != 0)
@@ -1969,13 +2306,27 @@ class MainActivity : AppCompatActivity() {
                 true
             )
         }
+        if (hiResSupported) addButton("HI-RES") {
+            hiRes = !hiRes
+            buildImageCapture()
+            bindCamera()
+            refreshButtons()
+            uiHandler.postDelayed({
+                val s = imageCapture?.resolutionInfo?.resolution
+                val txt = if (s != null) {
+                    val mp = String.format("%.1f", s.width * s.height / 1_000_000f)
+                    "${s.width}x${s.height} (~$mp MP)"
+                } else "unknown size"
+                say("HI-RES ${if (hiRes) "ON" else "OFF"}: photo size $txt", true)
+            }, 700L)
+        }
         addButton("COLOR") {
             colorIndex = (colorIndex + 1) % colorNames.size
             refreshButtons()
             say(
                 when (colorIndex) {
-                    1 -> "COLOR SOFT: lower saturation, reds pulled back, mild sharpening (JPEG, ~5 MP)"
-                    2 -> "COLOR NATURAL: stronger toning down of colors and reds (JPEG, ~5 MP)"
+                    1 -> "COLOR SOFT: lower saturation, reds pulled back, mild sharpening (JPEG)"
+                    2 -> "COLOR NATURAL: stronger toning down of colors and reds (JPEG)"
                     else -> "COLOR OFF: photo saved exactly as the phone made it"
                 },
                 true
@@ -1986,8 +2337,8 @@ class MainActivity : AppCompatActivity() {
             refreshButtons()
             say(
                 when (bokehNames[bokehIndex]) {
-                    "RADIAL" -> "RADIAL: sharp center, blurred edges with disc bokeh. Set blur with APERT (JPEG, ~5 MP)"
-                    "DEPTH" -> "DEPTH: tap your subject on the preview, hold still, then press CLICK (JPEG, ~5 MP)"
+                    "RADIAL" -> "RADIAL: sharp center, blurred edges with disc bokeh. Set blur with APERT (JPEG)"
+                    "DEPTH" -> "DEPTH: tap your subject on the preview, hold still, then press CLICK (JPEG)"
                     else -> "BOKEH OFF"
                 },
                 true
@@ -2111,6 +2462,7 @@ class MainActivity : AppCompatActivity() {
                 "LOOK" -> b.text = "LOOK " + lookNames[lookIndex]
                 "WB" -> b.text = "WB " + awbName(awbList[awbIndex])
                 "CAP" -> b.text = "CAP " + speedNames[speedIndex]
+                "HI-RES" -> b.text = if (hiRes) "HI-RES ON" else "HI-RES OFF"
                 "COLOR" -> b.text = "COLOR " + colorNames[colorIndex]
                 "BOKEH" -> b.text = "BOKEH " + bokehNames[bokehIndex]
                 "APERT" -> b.text = String.format("APERT f/%.1f", fNumber(apertureP))
@@ -2131,6 +2483,7 @@ class MainActivity : AppCompatActivity() {
                 "LOOK" -> lookIndex != 0
                 "WB" -> awbIndex != 0
                 "CAP" -> speedIndex != 0
+                "HI-RES" -> hiRes
                 "COLOR" -> colorIndex != 0
                 "BOKEH" -> bokehIndex != 0
                 "COMBINE" -> combineOn
@@ -2399,343 +2752,4 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takePhoto() {
-        if (bracketing || merging || capturing) return
-        when (bracket2Modes[bracket2Index]) {
-            "STK3" -> { runBracket(0, 3, true); return }
-            "STK5" -> { runBracket(0, 5, true); return }
-            "HDR3" -> { runBracket(3, 0, true); return }
-            "HDR5" -> { runBracket(5, 0, true); return }
-        }
-        when (bracket1Modes[bracket1Index]) {
-            "E3F3" -> { runBracket(3, 3, combineOn); return }
-            "E3F5" -> { runBracket(3, 5, combineOn); return }
-            "E5F3" -> { runBracket(5, 3, combineOn); return }
-            "E5F5" -> { runBracket(5, 5, combineOn); return }
-        }
-        when (bracketModes[bracketIndex]) {
-            "EXP 3" -> { runBracket(3, 0, combineOn); return }
-            "EXP 5" -> { runBracket(5, 0, combineOn); return }
-            "FOC 3" -> { runBracket(0, 3, combineOn); return }
-            "FOC 5" -> { runBracket(0, 5, combineOn); return }
-        }
-
-        val bokehMode = bokehNames[bokehIndex]
-        if (colorIndex != 0 || bokehMode != "OFF" || bwOn) {
-            if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
-                say("COLOR, BOKEH and B&W need JPEG. Tap FORMAT to switch to JPEG.", true)
-                return
-            }
-            if (bokehMode == "DEPTH") {
-                runDepth()
-                return
-            }
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val tf = File(cacheDir, "fx_$stamp.jpg")
-            capturing = true
-            showBusy("Capturing...")
-            shootToFile(tf) { ok ->
-                capturing = false
-                if (ok) {
-                    startProcess(
-                        listOf(tf),
-                        if (bokehMode == "RADIAL") 1 else 0,
-                        apertureStrength(),
-                        colorIndex,
-                        bwOn,
-                        stamp
-                    )
-                } else {
-                    hideBusy()
-                }
-            }
-            return
-        }
-
-        val format = formatList[formatIndex]
-        capturing = true
-        showBusy("Processing photo...")
-        shoot(null, null) { ok ->
-            capturing = false
-            if (ok) flashDone("Photo saved (${formatName(format)})")
-            else hideBusy()
-        }
-    }
-
-    private fun runDepth() {
-        if (camera == null) return
-        if (!hasFocus) {
-            say("This phone has no manual focus", true)
-            return
-        }
-        val origFocus = manualFocus
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val stops = listOf(1f, 0.5f, 0f).map { it * focusMin }
-        val temps = ArrayList<File>()
-        val handler = Handler(Looper.getMainLooper())
-        var i = 0
-        bracketing = true
-
-        fun restore() {
-            manualFocus = origFocus
-            applyOptions()
-            bracketing = false
-            refreshButtons()
-        }
-
-        fun next() {
-            if (i >= stops.size) {
-                restore()
-                startProcess(temps, 2, apertureStrength(), colorIndex, bwOn, stamp)
-                return
-            }
-            manualFocus = stops[i]
-            applyOptions()
-            showBusy("Depth shot ${i + 1}/3 - hold still")
-            handler.postDelayed({
-                val tf = File(cacheDir, "fx_${stamp}_$i.jpg")
-                shootToFile(tf) { ok ->
-                    if (ok) {
-                        temps.add(tf)
-                        i++
-                        next()
-                    } else {
-                        restore()
-                        hideBusy()
-                        temps.forEach { it.delete() }
-                    }
-                }
-            }, 900L)
-        }
-
-        next()
-    }
-
-    private fun rawPoint(u: Float, v: Float, deg: Int): Pair<Float, Float> = when (deg) {
-        90 -> Pair(v, 1f - u)
-        180 -> Pair(1f - u, 1f - v)
-        270 -> Pair(1f - v, u)
-        else -> Pair(u, v)
-    }
-
-    private fun startProcess(
-        files: List<File>,
-        bokeh: Int,
-        strength: Float,
-        color: Int,
-        mono: Boolean,
-        stamp: String
-    ) {
-        merging = true
-        showBusy("Processing...")
-        val su = subjU
-        val sv = subjV
-        val ed = edgeP / 100f
-        Thread {
-            val msg: String = try {
-                val deg = orientationDegrees(files[0].path)
-                val raw = rawPoint(su, sv, deg)
-                val bmp = Merger.process(
-                    files, bokeh, strength, color, mono, raw.first, raw.second, ed
-                ) { s ->
-                    runOnUiThread { showBusy(s) }
-                }
-                val out = if (deg != 0) {
-                    val m = Matrix()
-                    m.postRotate(deg.toFloat())
-                    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-                } else bmp
-                val ok = saveBitmapToGallery(out, "CamMC_FX_$stamp", "Pictures/CamMC")
-                if (ok) "Photo saved: CamMC_FX_$stamp"
-                else "Could not save the processed photo"
-            } catch (t: Throwable) {
-                try {
-                    copyFileToGallery(files[0], "CamMC_$stamp", "Pictures/CamMC")
-                } catch (e: Throwable) {
-                }
-                "Processing failed (${t.javaClass.simpleName}). Original photo saved"
-            }
-            files.forEach { it.delete() }
-            runOnUiThread {
-                merging = false
-                flashDone(msg, 4500L)
-            }
-        }.start()
-    }
-
-    private fun runBracket(expCount: Int, focCount: Int, merge: Boolean) {
-        if (camera == null) return
-        val origIso = manualIso
-        val origSs = manualShutter
-        val origFocus = manualFocus
-        val origEv = evIndex
-        val origLock = aeLock
-
-        if (merge && formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
-            say("Merging needs JPEG. Tap FORMAT to switch to JPEG.", true)
-            return
-        }
-        if (expCount > 0 && origIso == null && !evSupported) {
-            say("Set ISO and SHUTTER first for exposure bracketing", true)
-            return
-        }
-        if (focCount > 0 && !hasFocus) {
-            say("This phone has no manual focus", true)
-            return
-        }
-
-        val evStops: List<Float?> = when (expCount) {
-            0 -> listOf<Float?>(null)
-            3 -> listOf<Float?>(-1f, 0f, 1f)
-            else -> listOf<Float?>(-2f, -1f, 0f, 1f, 2f)
-        }
-        val focStops: List<Float?> = when {
-            focCount == 0 -> listOf<Float?>(null)
-            origFocus != null -> {
-                val step = focusMin * 0.1f
-                val h = focCount / 2
-                (-h..h).map { (origFocus + it * step).coerceIn(0f, focusMin) }
-            }
-            focCount == 3 -> listOf(1f, 0.5f, 0f).map { it * focusMin }
-            else -> listOf(1f, 0.75f, 0.5f, 0.25f, 0f).map { it * focusMin }
-        }
-
-        val steps = ArrayList<Pair<Float?, Float?>>()
-        for (f in focStops) {
-            for (e in evStops) {
-                steps.add(Pair(e, f))
-            }
-        }
-        val total = steps.size
-        val combined = expCount > 0 && focCount > 0
-
-        val label = when {
-            merge && combined -> "MIX_E${expCount}F${focCount}"
-            merge && focCount > 0 -> "STK$focCount"
-            merge -> "HDR$expCount"
-            combined -> "E${expCount}F${focCount}"
-            expCount > 0 -> "EXP$expCount"
-            else -> "FOC$focCount"
-        }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val folder = "Pictures/CamMC/${label}_$stamp"
-        val temps = ArrayList<File>()
-
-        bracketing = true
-        aeLock = false
-        val handler = Handler(Looper.getMainLooper())
-        var i = 0
-        var lastFocus: Float? = origFocus
-
-        fun restore() {
-            manualIso = origIso
-            manualShutter = origSs
-            manualFocus = origFocus
-            evIndex = origEv
-            aeLock = origLock
-            applyOptions()
-            try {
-                camera?.cameraControl?.setExposureCompensationIndex(evIndex)
-            } catch (e: Exception) {
-            }
-            bracketing = false
-            refreshButtons()
-        }
-
-        fun next() {
-            if (i >= total) {
-                restore()
-                if (merge) {
-                    startMerge(temps, expCount, focCount, label, stamp)
-                } else {
-                    flashDone("Saved $total photos in $folder", 3500L)
-                }
-                return
-            }
-            val e = steps[i].first
-            val f = steps[i].second
-            var usedEv = false
-            var focusChanged = false
-
-            if (e != null) {
-                if (origIso != null && origSs != null) {
-                    manualShutter = Math.round(origSs * Math.pow(2.0, e.toDouble()))
-                        .coerceIn(ssMin, ssMax)
-                } else {
-                    evIndex = (origEv + Math.round(e / evStep)).coerceIn(evMin, evMax)
-                    usedEv = true
-                }
-            }
-            if (f != null) {
-                if (f != lastFocus) focusChanged = true
-                manualFocus = f
-                lastFocus = f
-            }
-            applyOptions()
-            if (usedEv) {
-                try {
-                    camera?.cameraControl?.setExposureCompensationIndex(evIndex)
-                } catch (ex: Exception) {
-                }
-            }
-            val wait = if (focusChanged || usedEv) 800L else 300L
-
-            val fileName = if (combined) {
-                val fi = i / evStops.size + 1
-                val ei = i % evStops.size + 1
-                "${label}_F${fi}_E${ei}"
-            } else {
-                "${label}_${i + 1}of$total"
-            }
-
-            showBusy("Shot ${i + 1}/$total" + if (merge) "  (merge after)" else "")
-            handler.postDelayed({
-                if (merge) {
-                    val tf = File(cacheDir, "merge_${stamp}_$i.jpg")
-                    shootToFile(tf) { ok ->
-                        if (ok) {
-                            temps.add(tf)
-                            i++
-                            next()
-                        } else {
-                            restore()
-                            hideBusy()
-                            temps.forEach { it.delete() }
-                        }
-                    }
-                } else {
-                    shoot(folder, fileName) { ok ->
-                        if (ok) {
-                            i++
-                            next()
-                        } else {
-                            restore()
-                            hideBusy()
-                        }
-                    }
-                }
-            }, wait)
-        }
-
-        next()
-    }
-
-    // ---------- merging ----------
-
-    private fun orientationDegrees(path: String): Int = try {
-        when (ExifInterface(path).getAttributeInt(
-            ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-        )) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270
-            else -> 0
-        }
-    } catch (e: Exception) {
-        0
-    }
-
-    private fun galleryValues(name: String, folder: String): ContentValues =
-        ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.jpg")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT 
+        if (bracketing || mergi
