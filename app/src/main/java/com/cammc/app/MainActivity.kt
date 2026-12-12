@@ -12,6 +12,8 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
@@ -22,8 +24,11 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Rational
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
@@ -34,7 +39,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.Camera2CameraControl
@@ -45,6 +49,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraFilter
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -63,6 +68,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -98,9 +104,175 @@ class GridView(context: Context) : View(context) {
     }
 }
 
+class ShutterView(context: Context) : View(context) {
+    var busy: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+    private var angle = 0f
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.WHITE
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+    }
+    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#EF6C00")
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    override fun setPressed(pressed: Boolean) {
+        super.setPressed(pressed)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = min(width, height) / 2f
+        val sw = r * 0.09f
+        ringPaint.strokeWidth = sw
+        arcPaint.strokeWidth = sw * 1.4f
+        val outer = r - sw
+        canvas.drawCircle(cx, cy, outer, ringPaint)
+        val inner = when {
+            busy -> outer * 0.62f
+            isPressed -> outer * 0.70f
+            else -> outer * 0.80f
+        }
+        fillPaint.color = if (busy) Color.parseColor("#8A8A8A") else Color.WHITE
+        canvas.drawCircle(cx, cy, inner, fillPaint)
+        if (busy) {
+            angle = (angle + 9f) % 360f
+            canvas.drawArc(
+                RectF(cx - outer, cy - outer, cx + outer, cy + outer),
+                angle, 100f, false, arcPaint
+            )
+            postInvalidateOnAnimation()
+        }
+    }
+}
+
+class RingScroll(context: Context) : HorizontalScrollView(context) {
+    private val dens = context.resources.displayMetrics.density
+    private var touching = false
+    private var lastIdx = -1
+    private val snapper = Runnable { snapNow() }
+
+    init {
+        isHorizontalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+    }
+
+    private fun content(): LinearLayout? = getChildAt(0) as? LinearLayout
+
+    fun refresh() {
+        post {
+            scrollTo(0, 0)
+            applyEffect()
+        }
+    }
+
+    fun centerOn(v: View) {
+        smoothScrollTo(max(0, v.left + v.width / 2 - width / 2), 0)
+    }
+
+    private fun applyEffect(): Int {
+        val c = content() ?: return -1
+        if (width == 0) return -1
+        val center = scrollX + width / 2f
+        val half = width / 2f
+        var nearest = -1
+        var best = Float.MAX_VALUE
+        for (i in 0 until c.childCount) {
+            val v = c.getChildAt(i)
+            val vc = v.left + v.width / 2f
+            val dist = abs(vc - center)
+            if (dist < best) {
+                best = dist
+                nearest = i
+            }
+            val a = (dist / half).coerceIn(0f, 1f)
+            val s = 1f - 0.30f * a * a
+            v.scaleX = s
+            v.scaleY = s
+            v.alpha = (1f - 0.9f * a * a).coerceIn(0.1f, 1f)
+            v.translationY = a * a * 9f * dens
+        }
+        return nearest
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        val c = content()
+        if (c != null && c.childCount > 0 && width > 0) {
+            val fw = c.getChildAt(0).width
+            val lw = c.getChildAt(c.childCount - 1).width
+            val pl = max(0, width / 2 - fw / 2)
+            val pr = max(0, width / 2 - lw / 2)
+            if (c.paddingLeft != pl || c.paddingRight != pr) {
+                post { c.setPadding(pl, 0, pr, 0) }
+            }
+        }
+        lastIdx = applyEffect()
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        val idx = applyEffect()
+        if (idx != lastIdx) {
+            lastIdx = idx
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        if (!touching) scheduleSnap()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touching = true
+                removeCallbacks(snapper)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touching = false
+                scheduleSnap()
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun scheduleSnap() {
+        removeCallbacks(snapper)
+        postDelayed(snapper, 100)
+    }
+
+    private fun snapNow() {
+        if (touching) return
+        val c = content() ?: return
+        if (c.childCount == 0) return
+        val center = scrollX + width / 2f
+        var target = scrollX
+        var best = Float.MAX_VALUE
+        for (i in 0 until c.childCount) {
+            val v = c.getChildAt(i)
+            val vc = v.left + v.width / 2f
+            val d = abs(vc - center)
+            if (d < best) {
+                best = d
+                target = (vc - width / 2f).toInt()
+            }
+        }
+        if (abs(target - scrollX) > 2) smoothScrollTo(max(0, target), 0)
+    }
+}
+
 object Merger {
     private const val MAX_SIDE = 2600
-    private const val SMALL_SIDE = 1000
+    private const val SMALL_SIDE = 1200
 
     class Pic(val px: IntArray, val w: Int, val h: Int)
 
@@ -298,7 +470,43 @@ object Merger {
         return m
     }
 
-    private fun depthMask(files: List<File>): Depth {
+    private fun guidedFilter(
+        g: FloatArray,
+        p: FloatArray,
+        w: Int,
+        h: Int,
+        r: Int,
+        eps: Float
+    ): FloatArray {
+        val n = w * h
+        val t = FloatArray(n)
+        val meanG = g.copyOf()
+        boxBlur(meanG, t, w, h, r)
+        val meanP = p.copyOf()
+        boxBlur(meanP, t, w, h, r)
+        val corrG = FloatArray(n)
+        for (i in 0 until n) corrG[i] = g[i] * g[i]
+        boxBlur(corrG, t, w, h, r)
+        val corrGP = FloatArray(n)
+        for (i in 0 until n) corrGP[i] = g[i] * p[i]
+        boxBlur(corrGP, t, w, h, r)
+        val a = FloatArray(n)
+        val b = FloatArray(n)
+        for (i in 0 until n) {
+            val varG = corrG[i] - meanG[i] * meanG[i]
+            val cov = corrGP[i] - meanG[i] * meanP[i]
+            val ai = cov / (varG + eps)
+            a[i] = ai
+            b[i] = meanP[i] - ai * meanG[i]
+        }
+        boxBlur(a, t, w, h, r)
+        boxBlur(b, t, w, h, r)
+        val q = FloatArray(n)
+        for (i in 0 until n) q[i] = a[i] * g[i] + b[i]
+        return q
+    }
+
+    private fun depthMask(files: List<File>, sx: Float, sy: Float, edge: Float): Depth {
         val smalls = files.map { decodeMax(it.path, SMALL_SIDE) }
         val w = smalls[0].w
         val h = smalls[0].h
@@ -313,6 +521,7 @@ object Merger {
             sharp.add(s)
         }
         val d = FloatArray(n)
+        val conf = FloatArray(n)
         for (i in 0 until n) {
             var tot = 1f
             var acc = 0f
@@ -323,24 +532,58 @@ object Merger {
                 acc += k * vv
             }
             d[i] = acc / tot
+            conf[i] = tot / (tot + 300f)
         }
-        boxBlur(d, t, w, h, 5)
+
+        // spread depth from textured areas into flat areas
+        val dc = FloatArray(n)
+        for (i in 0 until n) dc[i] = d[i] * conf[i]
+        boxBlur(dc, t, w, h, 8)
+        val cs = conf.copyOf()
+        boxBlur(cs, t, w, h, 8)
+        for (i in 0 until n) {
+            d[i] = if (cs[i] > 0.03f) dc[i] / cs[i] else d[i]
+        }
+
+        // depth of the subject around the chosen point
+        val cx = (sx * w).toInt().coerceIn(0, w - 1)
+        val cy = (sy * h).toInt().coerceIn(0, h - 1)
+        val rx = maxOf(4, w * 5 / 100)
+        val ry = maxOf(4, h * 5 / 100)
         var sum = 0f
-        var cnt = 0
-        for (y in h * 35 / 100 until h * 65 / 100) {
-            for (x in w * 35 / 100 until w * 65 / 100) {
-                sum += d[y * w + x]
-                cnt++
+        var cnt = 0f
+        for (y in (cy - ry).coerceAtLeast(0)..(cy + ry).coerceAtMost(h - 1)) {
+            for (x in (cx - rx).coerceAtLeast(0)..(cx + rx).coerceAtMost(w - 1)) {
+                val i = y * w + x
+                val wt = conf[i] + 0.02f
+                sum += d[i] * wt
+                cnt += wt
             }
         }
-        val ds = if (cnt > 0) sum / cnt else 1f
+        val ds = if (cnt > 0f) sum / cnt else 1f
+        val subj = Math.round(ds).coerceIn(0, files.size - 1)
+
+        // hard cutoff: subject area gets no blur at all
         val m = FloatArray(n)
+        val lo = 0.22f
+        val hi = 0.85f
         for (i in 0 until n) {
-            m[i] = (abs(d[i] - ds) * 1.3f).coerceIn(0f, 1f)
+            val x = ((abs(d[i] - ds) - lo) / (hi - lo)).coerceIn(0f, 1f)
+            m[i] = x * x * (3f - 2f * x)
         }
-        boxBlur(m, t, w, h, 4)
-        val subject = Math.round(ds).coerceIn(0, files.size - 1)
-        return Depth(m, smalls, subject)
+
+        // snap mask edges onto the real edges of the photo
+        val guide = FloatArray(n)
+        val base = smalls[subj]
+        for (i in 0 until n) guide[i] = gray(base.px[i]) / 255f
+        val r = (3 + 7 * (1f - edge)).toInt()
+        val eps = 0.0003f + 0.01f * (1f - edge) * (1f - edge)
+        val q = guidedFilter(guide, m, w, h, r, eps)
+        for (i in 0 until n) {
+            val x = ((q[i] - 0.2f) / 0.6f).coerceIn(0f, 1f)
+            q[i] = x * x * (3f - 2f * x)
+        }
+        return Depth(q, smalls, subj)
     }
 
     private fun bokehBlur(src: Pic, m: FloatArray, rMax: Float): IntArray {
@@ -510,6 +753,9 @@ object Merger {
         strength: Float,
         color: Int,
         mono: Boolean,
+        sx: Float,
+        sy: Float,
+        edge: Float,
         progress: (String) -> Unit
     ): Bitmap {
         var baseFile = files[0]
@@ -517,7 +763,7 @@ object Merger {
         var mask: FloatArray? = null
         if (bokeh == 2) {
             progress("Building depth map...")
-            val d = depthMask(files)
+            val d = depthMask(files, sx, sy, edge)
             baseFile = files[d.subject]
             small = d.smalls[d.subject]
             mask = d.m
@@ -562,11 +808,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var frame: FrameLayout
     private lateinit var grid: GridView
+    private lateinit var ring: RingScroll
     private lateinit var bar: LinearLayout
     private lateinit var panel: LinearLayout
     private lateinit var panelLabel: TextView
     private lateinit var seek: SeekBar
-    private lateinit var shutterBtn: Button
+    private lateinit var shutterBtn: ShutterView
     private lateinit var bwBtn: Button
     private lateinit var zoomBtn: Button
     private lateinit var resetBtn: Button
@@ -575,8 +822,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var busyBox: LinearLayout
     private lateinit var busyBar: ProgressBar
     private lateinit var busyText: TextView
+    private lateinit var msgView: TextView
+    private lateinit var focusRing: View
     private val uiHandler = Handler(Looper.getMainLooper())
     private var doneRunnable: Runnable? = null
+    private var msgRunnable: Runnable? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var preview: Preview? = null
     private var imageCapture: ImageCapture? = null
@@ -636,6 +886,9 @@ class MainActivity : AppCompatActivity() {
     private val bokehNames = mutableListOf("OFF", "RADIAL")
     private var bokehIndex = 0
     private var apertureP = 15
+    private var edgeP = 60
+    private var subjU = 0.5f
+    private var subjV = 0.5f
 
     private val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
     private var lookIndex = 0
@@ -651,7 +904,7 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
-            else Toast.makeText(this, "Camera permission is needed", Toast.LENGTH_LONG).show()
+            else say("Camera permission is needed", true)
         }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -689,17 +942,60 @@ class MainActivity : AppCompatActivity() {
         else String.format("%.1fx", rr)
     }
 
-    private fun styledButton(text: String, onClick: () -> Unit): Button =
+    // ---------- look and feel helpers ----------
+
+    private fun bg(color: String, round: Boolean, radiusDp: Int = 20): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(color))
+            if (round) shape = GradientDrawable.OVAL
+            else cornerRadius = dp(radiusDp).toFloat()
+        }
+
+    private fun pillButton(text: String): Button = Button(this).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(Color.WHITE)
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(dp(16), 0, dp(16), 0)
+        background = bg("#444444", false)
+        stateListAnimator = null
+    }
+
+    private fun roundButton(text: String, textSp: Float, onClick: () -> Unit): Button =
         Button(this).apply {
             this.text = text
-            textSize = 12f
+            textSize = textSp
+            setAllCaps(false)
             setTextColor(Color.WHITE)
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(14), 0, dp(14), 0)
-            setBackgroundColor(Color.parseColor("#444444"))
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            background = bg("#444444", true)
+            stateListAnimator = null
             setOnClickListener { onClick() }
         }
+
+    private fun say(text: String, slow: Boolean = false) {
+        if (!::msgView.isInitialized) return
+        msgRunnable?.let { uiHandler.removeCallbacks(it) }
+        msgView.animate().cancel()
+        msgView.text = text
+        msgView.alpha = 0f
+        msgView.visibility = View.VISIBLE
+        msgView.animate().alpha(1f).setDuration(150).start()
+        val r = Runnable {
+            msgView.animate().alpha(0f).setDuration(250)
+                .withEndAction { msgView.visibility = View.GONE }
+                .start()
+        }
+        msgRunnable = r
+        uiHandler.postDelayed(r, if (slow) 3800L else 2200L)
+    }
 
     // ---------- progress overlay ----------
 
@@ -709,16 +1005,14 @@ class MainActivity : AppCompatActivity() {
         busyText.text = text
         busyBox.visibility = View.VISIBLE
         shutterBtn.isEnabled = false
-        shutterBtn.alpha = 0.4f
-        shutterBtn.text = "WAIT"
+        shutterBtn.busy = true
     }
 
     private fun hideBusy() {
         doneRunnable?.let { uiHandler.removeCallbacks(it) }
         busyBox.visibility = View.GONE
         shutterBtn.isEnabled = true
-        shutterBtn.alpha = 1f
-        shutterBtn.text = "CLICK"
+        shutterBtn.busy = false
     }
 
     private fun flashDone(text: String, ms: Long = 1800L) {
@@ -727,8 +1021,7 @@ class MainActivity : AppCompatActivity() {
         busyText.text = "✓ $text"
         busyBox.visibility = View.VISIBLE
         shutterBtn.isEnabled = true
-        shutterBtn.alpha = 1f
-        shutterBtn.text = "CLICK"
+        shutterBtn.busy = false
         val r = Runnable { busyBox.visibility = View.GONE }
         doneRunnable = r
         uiHandler.postDelayed(r, ms)
@@ -746,28 +1039,35 @@ class MainActivity : AppCompatActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         grid = GridView(this)
+        focusRing = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), Color.WHITE)
+            }
+            visibility = View.GONE
+        }
         frame.addView(previewView)
         frame.addView(grid)
+        frame.addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
         root.addView(frame, FrameLayout.LayoutParams(10, 10))
         updateFrame()
 
-        shutterBtn = Button(this).apply {
-            text = "CLICK"
+        shutterBtn = ShutterView(this).apply {
             setOnClickListener { takePhoto() }
         }
-        val shutterParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(60)
-        }
-        root.addView(shutterBtn, shutterParams)
+        root.addView(
+            shutterBtn,
+            FrameLayout.LayoutParams(dp(72), dp(72)).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(34)
+            }
+        )
 
-        bwBtn = styledButton("B&W") { toggleBw() }
-        zoomBtn = styledButton("1x") { toggleZoom() }
-        resetBtn = styledButton("RESET") { resetAll(true) }
-        resetBtn.setBackgroundColor(Color.parseColor("#C62828"))
+        bwBtn = roundButton("B&W", 11f) { toggleBw() }
+        zoomBtn = roundButton("1x", 13f) { toggleZoom() }
+        resetBtn = roundButton("RESET", 10f) { resetAll(true) }
+        resetBtn.background = bg("#C62828", true)
         lensBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -775,36 +1075,32 @@ class MainActivity : AppCompatActivity() {
         }
         val leftBox = LinearLayout(this).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            addView(bwBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
+            addView(bwBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         val midBox = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            addView(zoomBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
+            addView(zoomBtn, LinearLayout.LayoutParams(dp(52), dp(52)))
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(16), 0, dp(16), 0)
             addView(leftBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(midBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(lensBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         }
         root.addView(
             row,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(52)).apply {
                 gravity = Gravity.BOTTOM
-                bottomMargin = dp(116)
+                bottomMargin = dp(122)
             }
         )
         root.addView(
             resetBtn,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, dp(44)
-            ).apply {
+            FrameLayout.LayoutParams(dp(54), dp(54)).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                bottomMargin = dp(62)
-                marginEnd = dp(16)
+                bottomMargin = dp(43)
+                marginEnd = dp(24)
             }
         )
 
@@ -812,15 +1108,30 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val scroll = HorizontalScrollView(this).apply {
+        ring = RingScroll(this).apply {
             setBackgroundColor(Color.argb(110, 0, 0, 0))
-            isHorizontalScrollBarEnabled = false
-            addView(bar)
+            addView(
+                bar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
         }
         root.addView(
-            scroll,
+            ring,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(56)).apply {
                 gravity = Gravity.TOP
+            }
+        )
+        val notch = View(this).apply {
+            background = bg("#FFFFFF", false, 2)
+        }
+        root.addView(
+            notch,
+            FrameLayout.LayoutParams(dp(26), dp(3)).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = dp(52)
             }
         )
 
@@ -849,6 +1160,26 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        msgView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            maxWidth = resources.displayMetrics.widthPixels - dp(40)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = bg("#E6202020", false, 18)
+            visibility = View.GONE
+        }
+        root.addView(
+            msgView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(184)
+            }
+        )
+
         busyBar = ProgressBar(this)
         busyText = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -858,7 +1189,7 @@ class MainActivity : AppCompatActivity() {
         busyBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(210, 0, 0, 0))
+            background = bg("#D2000000", false, 16)
             setPadding(dp(18), dp(14), dp(18), dp(14))
             visibility = View.GONE
             addView(busyBar, LinearLayout.LayoutParams(dp(28), dp(28)))
@@ -906,6 +1237,9 @@ class MainActivity : AppCompatActivity() {
                     "APERT" -> {
                         apertureP = p
                     }
+                    "EDGE" -> {
+                        edgeP = p
+                    }
                 }
                 refreshButtons()
             }
@@ -933,8 +1267,16 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
             })
+        val tapDetector = GestureDetector(this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (!scaleDetector.isInProgress) onTapPreview(e.x, e.y)
+                    return true
+                }
+            })
         previewView.setOnTouchListener { _, event ->
             scaleDetector.onTouchEvent(event)
+            tapDetector.onTouchEvent(event)
             true
         }
 
@@ -942,6 +1284,41 @@ class MainActivity : AppCompatActivity() {
             == PackageManager.PERMISSION_GRANTED
         ) startCamera()
         else permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun onTapPreview(x: Float, y: Float) {
+        val vw = previewView.width.toFloat()
+        val vh = previewView.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        subjU = (x / vw).coerceIn(0f, 1f)
+        subjV = (y / vh).coerceIn(0f, 1f)
+        showFocusRing(x, y)
+        if (manualFocus == null) {
+            try {
+                val pt = previewView.meteringPointFactory.createPoint(x, y)
+                camera?.cameraControl?.startFocusAndMetering(
+                    FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF).build()
+                )
+            } catch (e: Exception) {
+            }
+        }
+        if (bokehNames.getOrNull(bokehIndex) == "DEPTH") {
+            say("Subject set. Hold still and press CLICK")
+        }
+    }
+
+    private fun showFocusRing(x: Float, y: Float) {
+        val s = dp(64)
+        focusRing.layoutParams = FrameLayout.LayoutParams(s, s).apply {
+            leftMargin = (x - s / 2f).toInt()
+            topMargin = (y - s / 2f).toInt()
+        }
+        focusRing.animate().cancel()
+        focusRing.alpha = 1f
+        focusRing.visibility = View.VISIBLE
+        focusRing.animate().alpha(0f).setStartDelay(900).setDuration(500)
+            .withEndAction { focusRing.visibility = View.GONE }
+            .start()
     }
 
     private fun updateFrame() {
@@ -1074,7 +1451,7 @@ class MainActivity : AppCompatActivity() {
         updateBottomRow()
         refreshButtons()
         val mm = if (o.eqMm > 0f) "  (~${o.eqMm.toInt()}mm equivalent)" else ""
-        Toast.makeText(this, "Lens ${o.label}$mm", Toast.LENGTH_SHORT).show()
+        say("Lens ${o.label}$mm")
     }
 
     // ---------- bottom row: B&W, zoom, reset ----------
@@ -1095,12 +1472,11 @@ class MainActivity : AppCompatActivity() {
         bwOn = !bwOn
         applyBwPreview()
         refreshButtons()
-        Toast.makeText(
-            this,
+        say(
             if (bwOn) "B&W ON: JPEG photos are saved in black and white (~5 MP). DNG stays in color."
             else "B&W OFF",
-            Toast.LENGTH_LONG
-        ).show()
+            true
+        )
     }
 
     private fun toggleZoom() {
@@ -1113,7 +1489,7 @@ class MainActivity : AppCompatActivity() {
         zoomBtn.text = fmtZoom(target)
         val eq = lensOpts.getOrNull(lensIndex)?.eqMm ?: 0f
         val mm = if (eq > 0f) "  (~${(eq * target).toInt()}mm, 35mm equivalent)" else ""
-        Toast.makeText(this, "Zoom ${fmtZoom(target)}$mm", Toast.LENGTH_SHORT).show()
+        say("Zoom ${fmtZoom(target)}$mm")
     }
 
     private fun updateBottomRow() {
@@ -1128,14 +1504,12 @@ class MainActivity : AppCompatActivity() {
         if (lensOpts.size > 1) {
             lensBox.visibility = View.VISIBLE
             for ((i, o) in lensOpts.withIndex()) {
-                val b = styledButton(o.label) { switchLens(i) }
-                b.textSize = 11f
-                b.setPadding(dp(8), 0, dp(8), 0)
+                val b = roundButton(o.label, 11f) { switchLens(i) }
                 lensBox.addView(
                     b,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)
-                    ).apply { setMargins(dp(3), 0, dp(3), 0) }
+                    LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                        setMargins(dp(3), 0, dp(3), 0)
+                    }
                 )
                 lensBtns.add(b)
             }
@@ -1160,6 +1534,9 @@ class MainActivity : AppCompatActivity() {
         combineOn = false
         bwOn = false
         apertureP = 15
+        edgeP = 60
+        subjU = 0.5f
+        subjV = 0.5f
         speedIndex = 0
         active = null
         panel.visibility = View.GONE
@@ -1185,11 +1562,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         refreshButtons()
-        Toast.makeText(
-            this,
-            "Reset: all manual settings are back to auto",
-            Toast.LENGTH_SHORT
-        ).show()
+        say("Reset: all manual settings are back to auto")
     }
 
     // ---------- camera ----------
@@ -1409,31 +1782,28 @@ class MainActivity : AppCompatActivity() {
         if (evSupported) addButton("EV") { select("EV") }
         if (hasAeLock) addButton("AE") {
             if (manualIso != null) {
-                Toast.makeText(
-                    this, "Tap RESET first. Manual ISO/SHUTTER overrides AE.", Toast.LENGTH_SHORT
-                ).show()
+                say("Tap RESET first. Manual ISO/SHUTTER overrides AE.")
             } else {
                 aeLock = !aeLock
                 applyOptions()
                 refreshButtons()
-                Toast.makeText(
-                    this,
+                say(
                     if (aeLock) "AE-L: exposure locked (still subject)"
-                    else "AE-C: exposure follows the scene (moving subject)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                    else "AE-C: exposure follows the scene (moving subject)"
+                )
             }
         }
         if (lookSupported) addButton("LOOK") {
             lookIndex = (lookIndex + 1) % lookNames.size
             applyOptions()
             refreshButtons()
-            val msg = when (lookIndex) {
-                1 -> "NATURAL: effects off, sRGB tone curve, mild sharpening"
-                2 -> "NEUTRAL: like NATURAL, with sharpening off if supported"
-                else -> "STD: phone default processing"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            say(
+                when (lookIndex) {
+                    1 -> "NATURAL: effects off, sRGB tone curve, mild sharpening"
+                    2 -> "NEUTRAL: like NATURAL, with sharpening off if supported"
+                    else -> "STD: phone default processing"
+                }
+            )
         }
         if (awbList.size > 1) addButton("WB") {
             awbIndex = (awbIndex + 1) % awbList.size
@@ -1445,34 +1815,41 @@ class MainActivity : AppCompatActivity() {
             buildImageCapture()
             bindCamera()
             refreshButtons()
-            val msg = when (speedNames[speedIndex]) {
-                "FAST" -> "FAST: quicker capture, lighter processing (JPEG)"
-                "ZSL" -> "ZSL: saves the frame you see in the preview (JPEG)"
-                else -> "QUAL: slower capture, maximum quality (JPEG)"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            say(
+                when (speedNames[speedIndex]) {
+                    "FAST" -> "FAST: quicker capture, lighter processing (JPEG)"
+                    "ZSL" -> "ZSL: saves the frame you see in the preview (JPEG)"
+                    else -> "QUAL: slower capture, maximum quality (JPEG)"
+                },
+                true
+            )
         }
         addButton("COLOR") {
             colorIndex = (colorIndex + 1) % colorNames.size
             refreshButtons()
-            val msg = when (colorIndex) {
-                1 -> "COLOR SOFT: lower saturation, reds pulled back, mild sharpening (JPEG, saved at ~5 MP)"
-                2 -> "COLOR NATURAL: stronger toning down of colors and reds (JPEG, saved at ~5 MP)"
-                else -> "COLOR OFF: photo saved exactly as the phone made it"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            say(
+                when (colorIndex) {
+                    1 -> "COLOR SOFT: lower saturation, reds pulled back, mild sharpening (JPEG, ~5 MP)"
+                    2 -> "COLOR NATURAL: stronger toning down of colors and reds (JPEG, ~5 MP)"
+                    else -> "COLOR OFF: photo saved exactly as the phone made it"
+                },
+                true
+            )
         }
         addButton("BOKEH") {
             bokehIndex = (bokehIndex + 1) % bokehNames.size
             refreshButtons()
-            val msg = when (bokehNames[bokehIndex]) {
-                "RADIAL" -> "RADIAL: sharp center, blurred edges with disc bokeh. Set blur with APERT (JPEG, ~5 MP)"
-                "DEPTH" -> "DEPTH: 3 focus shots build a depth map. Hold still. Subject = what is sharp in the center (JPEG, ~5 MP)"
-                else -> "BOKEH OFF"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            say(
+                when (bokehNames[bokehIndex]) {
+                    "RADIAL" -> "RADIAL: sharp center, blurred edges with disc bokeh. Set blur with APERT (JPEG, ~5 MP)"
+                    "DEPTH" -> "DEPTH: tap your subject on the preview, hold still, then press CLICK (JPEG, ~5 MP)"
+                    else -> "BOKEH OFF"
+                },
+                true
+            )
         }
         addButton("APERT") { select("APERT") }
+        if (hasFocus) addButton("EDGE") { select("EDGE") }
         addButton("RATIO") {
             ratioIndex = (ratioIndex + 1) % ratioNames.size
             if (active == "RATIO") {
@@ -1497,11 +1874,7 @@ class MainActivity : AppCompatActivity() {
             refreshButtons()
             val f = formatList[formatIndex]
             if (f != ImageCapture.OUTPUT_FORMAT_JPEG) {
-                Toast.makeText(
-                    this,
-                    "${formatName(f)}: DNG saves the full sensor, ratio crop does not apply to it",
-                    Toast.LENGTH_LONG
-                ).show()
+                say("${formatName(f)}: DNG saves the full sensor, ratio crop does not apply to it", true)
             }
         }
         if (bracketModes.size > 1) addButton("BKT") {
@@ -1511,15 +1884,15 @@ class MainActivity : AppCompatActivity() {
                 bracket2Index = 0
             }
             refreshButtons()
-            val m = bracketModes[bracketIndex]
-            val msg = when (m) {
-                "EXP 3" -> "Exposure bracket: 3 shots (-1, 0, +1 EV)"
-                "EXP 5" -> "Exposure bracket: 5 shots (-2 to +2 EV)"
-                "FOC 3" -> "Focus bracket: 3 shots"
-                "FOC 5" -> "Focus bracket: 5 shots"
-                else -> "Bracketing off"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            say(
+                when (bracketModes[bracketIndex]) {
+                    "EXP 3" -> "Exposure bracket: 3 shots (-1, 0, +1 EV)"
+                    "EXP 5" -> "Exposure bracket: 5 shots (-2 to +2 EV)"
+                    "FOC 3" -> "Focus bracket: 3 shots"
+                    "FOC 5" -> "Focus bracket: 5 shots"
+                    else -> "Bracketing off"
+                }
+            )
         }
         if (bracket1Modes.size > 1) addButton("BKT-1") {
             bracket1Index = (bracket1Index + 1) % bracket1Modes.size
@@ -1528,15 +1901,15 @@ class MainActivity : AppCompatActivity() {
                 bracket2Index = 0
             }
             refreshButtons()
-            val m = bracket1Modes[bracket1Index]
-            val msg = when (m) {
-                "E3F3" -> "Combined: 3 exposures x 3 focus points = 9 shots"
-                "E3F5" -> "Combined: 3 exposures x 5 focus points = 15 shots"
-                "E5F3" -> "Combined: 5 exposures x 3 focus points = 15 shots"
-                "E5F5" -> "Combined: 5 exposures x 5 focus points = 25 shots"
-                else -> "Combined bracketing off"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            say(
+                when (bracket1Modes[bracket1Index]) {
+                    "E3F3" -> "Combined: 3 exposures x 3 focus points = 9 shots"
+                    "E3F5" -> "Combined: 3 exposures x 5 focus points = 15 shots"
+                    "E5F3" -> "Combined: 5 exposures x 3 focus points = 15 shots"
+                    "E5F5" -> "Combined: 5 exposures x 5 focus points = 25 shots"
+                    else -> "Combined bracketing off"
+                }
+            )
         }
         if (bracket2Modes.size > 1) addButton("BKT-2") {
             bracket2Index = (bracket2Index + 1) % bracket2Modes.size
@@ -1545,37 +1918,41 @@ class MainActivity : AppCompatActivity() {
                 bracket1Index = 0
             }
             refreshButtons()
-            val m = bracket2Modes[bracket2Index]
-            val msg = when (m) {
-                "STK3" -> "Focus stack: 3 shots merged into 1 photo (JPEG only)"
-                "STK5" -> "Focus stack: 5 shots merged into 1 photo (JPEG only)"
-                "HDR3" -> "Exposure merge: 3 shots into 1 photo (JPEG only)"
-                "HDR5" -> "Exposure merge: 5 shots into 1 photo (JPEG only)"
-                else -> "Auto-merge off"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            say(
+                when (bracket2Modes[bracket2Index]) {
+                    "STK3" -> "Focus stack: 3 shots merged into 1 photo (JPEG only)"
+                    "STK5" -> "Focus stack: 5 shots merged into 1 photo (JPEG only)"
+                    "HDR3" -> "Exposure merge: 3 shots into 1 photo (JPEG only)"
+                    "HDR5" -> "Exposure merge: 5 shots into 1 photo (JPEG only)"
+                    else -> "Auto-merge off"
+                }
+            )
         }
         if (bracketModes.size > 1 || bracket1Modes.size > 1) addButton("COMBINE") {
             combineOn = !combineOn
             refreshButtons()
-            Toast.makeText(
-                this,
+            say(
                 if (combineOn)
                     "COMBINE ON: BKT and BKT-1 sets are merged into ONE photo and the extra shots are deleted (JPEG only)"
                 else
                     "COMBINE OFF: every shot is saved separately in a folder",
-                Toast.LENGTH_LONG
-            ).show()
+                true
+            )
         }
         updateBottomRow()
         refreshButtons()
+        ring.refresh()
     }
 
     private fun addButton(name: String, onClick: () -> Unit) {
-        val b = styledButton(name, onClick)
+        val b = pillButton(name)
+        b.setOnClickListener {
+            onClick()
+            b.post { ring.centerOn(b) }
+        }
         val lp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
-        ).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) }
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)
+        ).apply { setMargins(dp(5), 0, dp(5), 0) }
         bar.addView(b, lp)
         buttons[name] = b
     }
@@ -1590,6 +1967,7 @@ class MainActivity : AppCompatActivity() {
                 "COLOR" -> b.text = "COLOR " + colorNames[colorIndex]
                 "BOKEH" -> b.text = "BOKEH " + bokehNames[bokehIndex]
                 "APERT" -> b.text = String.format("APERT f/%.1f", fNumber(apertureP))
+                "EDGE" -> b.text = "EDGE $edgeP"
                 "RATIO" -> b.text = "RATIO " + ratioNames[ratioIndex]
                 "GRID" -> b.text = "GRID " + gridNames[gridMode]
                 "FORMAT" -> b.text = formatName(formatList[formatIndex])
@@ -1622,12 +2000,11 @@ class MainActivity : AppCompatActivity() {
                 on -> "#2E7D32"
                 else -> "#444444"
             }
-            b.setBackgroundColor(Color.parseColor(color))
+            b.background = bg(color, false)
         }
-        bwBtn.text = if (bwOn) "B&W ON" else "B&W"
-        bwBtn.setBackgroundColor(Color.parseColor(if (bwOn) "#2E7D32" else "#444444"))
+        bwBtn.background = bg(if (bwOn) "#2E7D32" else "#444444", true)
         for ((i, b) in lensBtns.withIndex()) {
-            b.setBackgroundColor(Color.parseColor(if (i == lensIndex) "#EF6C00" else "#444444"))
+            b.background = bg(if (i == lensIndex) "#EF6C00" else "#444444", true)
         }
     }
 
@@ -1668,6 +2045,10 @@ class MainActivity : AppCompatActivity() {
             "APERT" -> {
                 seek.max = 100
                 seek.progress = apertureP
+            }
+            "EDGE" -> {
+                seek.max = 100
+                seek.progress = edgeP
             }
         }
         panelLabel.text = labelFor(name, seek.progress)
@@ -1742,7 +2123,7 @@ class MainActivity : AppCompatActivity() {
 
             Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
         } catch (e: Exception) {
-            Toast.makeText(this, "Control error: ${e.message}", Toast.LENGTH_SHORT).show()
+            say("Control error: ${e.message}")
         }
     }
 
@@ -1775,6 +2156,7 @@ class MainActivity : AppCompatActivity() {
         "EV" -> String.format("EV %+.1f", (evMin + p) * evStep)
         "RATIO" -> String.format("CUSTOM  1 : %.2f", 1f / (0.4f + p / 100f * 1.2f))
         "APERT" -> String.format("APERTURE f/%.1f   (lower f = more blur)", fNumber(p))
+        "EDGE" -> "EDGE $p   (higher = tighter outline, lower = softer)"
         else -> {
             val d = focusMin * p / 100f
             if (d < 0.01f) "FOCUS ∞" else String.format("FOCUS %.2f m", 1f / d)
@@ -1823,7 +2205,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onError(e: ImageCaptureException) {
-                Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                say("Error: ${e.message}", true)
                 if (!finished) {
                     finished = true
                     onFinished?.invoke(false)
@@ -1862,7 +2244,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
-                    Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                    say("Error: ${e.message}", true)
                     onDone(false)
                 }
             })
@@ -1892,11 +2274,7 @@ class MainActivity : AppCompatActivity() {
         val bokehMode = bokehNames[bokehIndex]
         if (colorIndex != 0 || bokehMode != "OFF" || bwOn) {
             if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
-                Toast.makeText(
-                    this,
-                    "COLOR, BOKEH and B&W need JPEG. Tap FORMAT to switch to JPEG.",
-                    Toast.LENGTH_LONG
-                ).show()
+                say("COLOR, BOKEH and B&W need JPEG. Tap FORMAT to switch to JPEG.", true)
                 return
             }
             if (bokehMode == "DEPTH") {
@@ -1938,7 +2316,7 @@ class MainActivity : AppCompatActivity() {
     private fun runDepth() {
         if (camera == null) return
         if (!hasFocus) {
-            Toast.makeText(this, "This phone has no manual focus", Toast.LENGTH_LONG).show()
+            say("This phone has no manual focus", true)
             return
         }
         val origFocus = manualFocus
@@ -1984,6 +2362,13 @@ class MainActivity : AppCompatActivity() {
         next()
     }
 
+    private fun rawPoint(u: Float, v: Float, deg: Int): Pair<Float, Float> = when (deg) {
+        90 -> Pair(v, 1f - u)
+        180 -> Pair(1f - u, 1f - v)
+        270 -> Pair(1f - v, u)
+        else -> Pair(u, v)
+    }
+
     private fun startProcess(
         files: List<File>,
         bokeh: Int,
@@ -1994,12 +2379,18 @@ class MainActivity : AppCompatActivity() {
     ) {
         merging = true
         showBusy("Processing...")
+        val su = subjU
+        val sv = subjV
+        val ed = edgeP / 100f
         Thread {
             val msg: String = try {
-                val bmp = Merger.process(files, bokeh, strength, color, mono) { s ->
+                val deg = orientationDegrees(files[0].path)
+                val raw = rawPoint(su, sv, deg)
+                val bmp = Merger.process(
+                    files, bokeh, strength, color, mono, raw.first, raw.second, ed
+                ) { s ->
                     runOnUiThread { showBusy(s) }
                 }
-                val deg = orientationDegrees(files[0].path)
                 val out = if (deg != 0) {
                     val m = Matrix()
                     m.postRotate(deg.toFloat())
@@ -2032,17 +2423,15 @@ class MainActivity : AppCompatActivity() {
         val origLock = aeLock
 
         if (merge && formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
-            Toast.makeText(
-                this, "Merging needs JPEG. Tap FORMAT to switch to JPEG.", Toast.LENGTH_LONG
-            ).show()
+            say("Merging needs JPEG. Tap FORMAT to switch to JPEG.", true)
             return
         }
         if (expCount > 0 && origIso == null && !evSupported) {
-            Toast.makeText(this, "Set ISO and SHUTTER first for exposure bracketing", Toast.LENGTH_LONG).show()
+            say("Set ISO and SHUTTER first for exposure bracketing", true)
             return
         }
         if (focCount > 0 && !hasFocus) {
-            Toast.makeText(this, "This phone has no manual focus", Toast.LENGTH_LONG).show()
+            say("This phone has no manual focus", true)
             return
         }
 
