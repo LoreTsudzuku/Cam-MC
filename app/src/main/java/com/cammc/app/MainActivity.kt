@@ -8,6 +8,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.hardware.camera2.CameraCharacteristics
@@ -40,6 +42,8 @@ import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraFilter
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -256,6 +260,25 @@ object Merger {
             perFocus.add(hdrOf(g.map { fileSrc(it) }))
         }
         return toBitmap(stackOf(perFocus.map { picSrc(it) }))
+    }
+
+    // ---------- black and white ----------
+
+    private fun monoInPlace(px: IntArray) {
+        for (i in px.indices) {
+            val p = px[i]
+            val y = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 151 + (p and 255) * 28) shr 8
+            px[i] = (255 shl 24) or (y shl 16) or (y shl 8) or y
+        }
+    }
+
+    fun toMono(b: Bitmap): Bitmap {
+        val w = b.width
+        val h = b.height
+        val px = IntArray(w * h)
+        b.getPixels(px, 0, w, 0, 0, w, h)
+        monoInPlace(px)
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
     }
 
     // ---------- bokeh + color pipeline ----------
@@ -486,6 +509,7 @@ object Merger {
         bokeh: Int,
         strength: Float,
         color: Int,
+        mono: Boolean,
         progress: (String) -> Unit
     ): Bitmap {
         var baseFile = files[0]
@@ -517,12 +541,23 @@ object Merger {
             progress("Adjusting colors...")
             colorize(px, s.w, s.h, color)
         }
+        if (mono) {
+            progress("Converting to black and white...")
+            monoInPlace(px)
+        }
         return Bitmap.createBitmap(px, s.w, s.h, Bitmap.Config.ARGB_8888)
     }
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
+
+    private class LensOpt(
+        val cameraId: String?,
+        val zoom: Float,
+        val eqMm: Float,
+        val label: String
+    )
 
     private lateinit var previewView: PreviewView
     private lateinit var frame: FrameLayout
@@ -532,6 +567,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var panelLabel: TextView
     private lateinit var seek: SeekBar
     private lateinit var shutterBtn: Button
+    private lateinit var bwBtn: Button
+    private lateinit var zoomBtn: Button
+    private lateinit var resetBtn: Button
+    private lateinit var lensBox: LinearLayout
+    private val lensBtns = mutableListOf<Button>()
     private lateinit var busyBox: LinearLayout
     private lateinit var busyBar: ProgressBar
     private lateinit var busyText: TextView
@@ -542,6 +582,9 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var controlsReady = false
+    private var currentSelector: CameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+    private var lensOpts: List<LensOpt> = emptyList()
+    private var lensIndex = 0
 
     private val buttons = mutableMapOf<String, Button>()
     private var active: String? = null
@@ -587,6 +630,7 @@ class MainActivity : AppCompatActivity() {
     private var merging = false
     private var capturing = false
 
+    private var bwOn = false
     private val colorNames = listOf("OFF", "SOFT", "NATURAL")
     private var colorIndex = 0
     private val bokehNames = mutableListOf("OFF", "RADIAL")
@@ -639,6 +683,24 @@ class MainActivity : AppCompatActivity() {
         return s.coerceIn(0f, 1f)
     }
 
+    private fun fmtZoom(r: Float): String {
+        val rr = Math.round(r * 10f) / 10f
+        return if (abs(rr - Math.round(rr).toFloat()) < 0.05f) "${Math.round(rr)}x"
+        else String.format("%.1fx", rr)
+    }
+
+    private fun styledButton(text: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(14), 0, dp(14), 0)
+            setBackgroundColor(Color.parseColor("#444444"))
+            setOnClickListener { onClick() }
+        }
+
     // ---------- progress overlay ----------
 
     private fun showBusy(text: String) {
@@ -681,6 +743,7 @@ class MainActivity : AppCompatActivity() {
         frame = FrameLayout(this)
         previewView = PreviewView(this).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         grid = GridView(this)
         frame.addView(previewView)
@@ -697,9 +760,53 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            bottomMargin = 120
+            bottomMargin = dp(60)
         }
         root.addView(shutterBtn, shutterParams)
+
+        bwBtn = styledButton("B&W") { toggleBw() }
+        zoomBtn = styledButton("1x") { toggleZoom() }
+        resetBtn = styledButton("RESET") { resetAll(true) }
+        resetBtn.setBackgroundColor(Color.parseColor("#C62828"))
+        lensBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        val leftBox = LinearLayout(this).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            addView(bwBtn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
+        }
+        val midBox = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            addView(zoomBtn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), 0, dp(12), 0)
+            addView(leftBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            addView(midBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            addView(lensBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        }
+        root.addView(
+            row,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                gravity = Gravity.BOTTOM
+                bottomMargin = dp(116)
+            }
+        )
+        root.addView(
+            resetBtn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(44)
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                bottomMargin = dp(62)
+                marginEnd = dp(16)
+            }
+        )
 
         bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -822,6 +929,7 @@ class MainActivity : AppCompatActivity() {
                     val newRatio = (zoom.zoomRatio * detector.scaleFactor)
                         .coerceIn(zoom.minZoomRatio, maxZoom)
                     cam.cameraControl.setZoomRatio(newRatio)
+                    zoomBtn.text = fmtZoom(newRatio)
                     return true
                 }
             })
@@ -838,7 +946,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateFrame() {
         val screenW = resources.displayMetrics.widthPixels
-        val maxH = resources.displayMetrics.heightPixels - dp(56) - dp(110)
+        val maxH = resources.displayMetrics.heightPixels - dp(56) - dp(176)
         val r = currentRatio()
         val w = minOf(screenW, (maxH * r).toInt())
         val h = (w / r).toInt()
@@ -847,6 +955,244 @@ class MainActivity : AppCompatActivity() {
             topMargin = dp(56)
         }
     }
+
+    // ---------- lenses ----------
+
+    private fun idOf(info: CameraInfo): String? = try {
+        Camera2CameraInfo.from(info).cameraId
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun isBack(info: CameraInfo): Boolean = try {
+        Camera2CameraInfo.from(info).getCameraCharacteristic(
+            CameraCharacteristics.LENS_FACING
+        ) == CameraCharacteristics.LENS_FACING_BACK
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun eqMmOf(info: CameraInfo): Float = try {
+        val c2 = Camera2CameraInfo.from(info)
+        val f = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+        val s = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (f == null || f.isEmpty() || s == null) 0f
+        else {
+            val diag = sqrt(s.width * s.width + s.height * s.height)
+            if (diag <= 0f) 0f else f[0] * 43.27f / diag
+        }
+    } catch (e: Exception) {
+        0f
+    }
+
+    private fun selectorFor(o: LensOpt): CameraSelector {
+        val id = o.cameraId ?: return CameraSelector.DEFAULT_BACK_CAMERA
+        return CameraSelector.Builder()
+            .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+            .addCameraFilter(CameraFilter { infos -> infos.filter { idOf(it) == id } })
+            .build()
+    }
+
+    private fun scanLenses(provider: ProcessCameraProvider) {
+        val list = ArrayList<LensOpt>()
+        var startIndex = 0
+        try {
+            val defInfo = provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA)
+            val defId = idOf(defInfo)
+            val defEq = eqMmOf(defInfo)
+            val cand = ArrayList<Pair<String?, Float>>()
+            cand.add(Pair(defId, defEq))
+            if (defEq > 0f) {
+                for (info in provider.availableCameraInfos) {
+                    if (!isBack(info)) continue
+                    val id = idOf(info) ?: continue
+                    if (id == defId) continue
+                    val eq = eqMmOf(info)
+                    if (eq <= 0f) continue
+                    if (cand.any { it.second > 0f && abs(it.second - eq) / eq < 0.05f }) continue
+                    cand.add(Pair(id, eq))
+                }
+            }
+            for (c in cand) {
+                val ratio = if (defEq > 0f && c.second > 0f) c.second / defEq else 1f
+                list.add(LensOpt(c.first, 1f, c.second, fmtZoom(ratio)))
+            }
+            val minZ = defInfo.zoomState.value?.minZoomRatio ?: 1f
+            if (defEq > 0f && minZ < 0.95f && cand.none { it.second < defEq * 0.9f }) {
+                list.add(LensOpt(defId, minZ, defEq * minZ, fmtZoom(minZ)))
+            }
+            list.sortBy { it.eqMm }
+            startIndex = list.indexOfFirst { it.cameraId == defId && it.zoom == 1f }
+            if (startIndex < 0) startIndex = 0
+        } catch (e: Exception) {
+            list.clear()
+            list.add(LensOpt(null, 1f, 0f, "1x"))
+        }
+        if (list.isEmpty()) list.add(LensOpt(null, 1f, 0f, "1x"))
+        lensOpts = list
+        lensIndex = startIndex
+        currentSelector = selectorFor(list[startIndex])
+    }
+
+    private fun refreshFormats(provider: ProcessCameraProvider) {
+        val formats = mutableListOf(ImageCapture.OUTPUT_FORMAT_JPEG)
+        try {
+            val caps = ImageCapture.getImageCaptureCapabilities(
+                provider.getCameraInfo(currentSelector)
+            )
+            val supported = caps.supportedOutputFormats
+            if (supported.contains(ImageCapture.OUTPUT_FORMAT_RAW)) {
+                formats.add(ImageCapture.OUTPUT_FORMAT_RAW)
+            }
+            if (supported.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
+                formats.add(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+            }
+        } catch (e: Exception) {
+        }
+        val old = formatList.getOrNull(formatIndex)
+        formatList = formats
+        val idx = if (old != null) formats.indexOf(old) else 0
+        formatIndex = if (idx < 0) 0 else idx
+    }
+
+    private fun switchLens(i: Int) {
+        if (bracketing || merging || capturing) return
+        if (i == lensIndex || i !in lensOpts.indices) return
+        val provider = cameraProvider ?: return
+        val o = lensOpts[i]
+        lensIndex = i
+        currentSelector = selectorFor(o)
+        resetState()
+        refreshFormats(provider)
+        buildImageCapture()
+        controlsReady = false
+        bindCamera()
+        try {
+            camera?.cameraControl?.setZoomRatio(o.zoom)
+        } catch (e: Exception) {
+        }
+        updateBottomRow()
+        refreshButtons()
+        val mm = if (o.eqMm > 0f) "  (~${o.eqMm.toInt()}mm equivalent)" else ""
+        Toast.makeText(this, "Lens ${o.label}$mm", Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------- bottom row: B&W, zoom, reset ----------
+
+    private fun applyBwPreview() {
+        if (bwOn) {
+            val cm = ColorMatrix()
+            cm.setSaturation(0f)
+            val p = Paint()
+            p.colorFilter = ColorMatrixColorFilter(cm)
+            previewView.setLayerType(View.LAYER_TYPE_HARDWARE, p)
+        } else {
+            previewView.setLayerType(View.LAYER_TYPE_NONE, null)
+        }
+    }
+
+    private fun toggleBw() {
+        bwOn = !bwOn
+        applyBwPreview()
+        refreshButtons()
+        Toast.makeText(
+            this,
+            if (bwOn) "B&W ON: JPEG photos are saved in black and white (~5 MP). DNG stays in color."
+            else "B&W OFF",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun toggleZoom() {
+        val cam = camera ?: return
+        val z = cam.cameraInfo.zoomState.value ?: return
+        val cur = z.zoomRatio
+        val target = (if (cur < 1.5f) 2f else 1f)
+            .coerceIn(z.minZoomRatio, min(z.maxZoomRatio, 10f))
+        cam.cameraControl.setZoomRatio(target)
+        zoomBtn.text = fmtZoom(target)
+        val eq = lensOpts.getOrNull(lensIndex)?.eqMm ?: 0f
+        val mm = if (eq > 0f) "  (~${(eq * target).toInt()}mm, 35mm equivalent)" else ""
+        Toast.makeText(this, "Zoom ${fmtZoom(target)}$mm", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateBottomRow() {
+        val cam = camera ?: return
+        val z = cam.cameraInfo.zoomState.value
+        zoomBtn.visibility =
+            if (z != null && z.maxZoomRatio >= 2f) View.VISIBLE else View.GONE
+        zoomBtn.text = fmtZoom(z?.zoomRatio ?: 1f)
+
+        lensBox.removeAllViews()
+        lensBtns.clear()
+        if (lensOpts.size > 1) {
+            lensBox.visibility = View.VISIBLE
+            for ((i, o) in lensOpts.withIndex()) {
+                val b = styledButton(o.label) { switchLens(i) }
+                b.textSize = 11f
+                b.setPadding(dp(8), 0, dp(8), 0)
+                lensBox.addView(
+                    b,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)
+                    ).apply { setMargins(dp(3), 0, dp(3), 0) }
+                )
+                lensBtns.add(b)
+            }
+        } else {
+            lensBox.visibility = View.GONE
+        }
+    }
+
+    private fun resetState() {
+        manualIso = null
+        manualShutter = null
+        manualFocus = null
+        aeLock = false
+        evIndex = 0
+        lookIndex = 0
+        awbIndex = 0
+        colorIndex = 0
+        bokehIndex = 0
+        bracketIndex = 0
+        bracket1Index = 0
+        bracket2Index = 0
+        combineOn = false
+        bwOn = false
+        apertureP = 15
+        speedIndex = 0
+        active = null
+        panel.visibility = View.GONE
+        applyBwPreview()
+    }
+
+    private fun resetAll(resetZoom: Boolean) {
+        if (bracketing || merging || capturing) return
+        val speedWas = speedIndex
+        resetState()
+        speedIndex = speedWas
+        applyOptions()
+        try {
+            camera?.cameraControl?.setExposureCompensationIndex(0)
+        } catch (e: Exception) {
+        }
+        if (resetZoom) {
+            try {
+                val base = lensOpts.getOrNull(lensIndex)?.zoom ?: 1f
+                camera?.cameraControl?.setZoomRatio(base)
+                zoomBtn.text = fmtZoom(base)
+            } catch (e: Exception) {
+            }
+        }
+        refreshButtons()
+        Toast.makeText(
+            this,
+            "Reset: all manual settings are back to auto",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    // ---------- camera ----------
 
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
@@ -863,23 +1209,9 @@ class MainActivity : AppCompatActivity() {
                 .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
-            val formats = mutableListOf(ImageCapture.OUTPUT_FORMAT_JPEG)
-            try {
-                val caps = ImageCapture.getImageCaptureCapabilities(
-                    provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA)
-                )
-                val supported = caps.supportedOutputFormats
-                if (supported.contains(ImageCapture.OUTPUT_FORMAT_RAW)) {
-                    formats.add(ImageCapture.OUTPUT_FORMAT_RAW)
-                }
-                if (supported.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
-                    formats.add(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
-                }
-            } catch (e: Exception) {
-            }
-            formatList = formats
+            scanLenses(provider)
             formatIndex = 0
-
+            refreshFormats(provider)
             buildImageCapture()
             bindCamera()
         }, ContextCompat.getMainExecutor(this))
@@ -920,7 +1252,7 @@ class MainActivity : AppCompatActivity() {
             .addUseCase(ic)
             .build()
         provider.unbindAll()
-        camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group)
+        camera = provider.bindToLifecycle(this, currentSelector, group)
         if (!controlsReady) {
             controlsReady = true
             setupControls()
@@ -939,6 +1271,16 @@ class MainActivity : AppCompatActivity() {
         val cam = camera ?: return
         bar.removeAllViews()
         buttons.clear()
+
+        hasManual = false
+        hasFocus = false
+        focusMin = 0f
+        evSupported = false
+        hasAeLock = false
+        lookSupported = false
+        edgeModes = IntArray(0)
+        nrModes = IntArray(0)
+        toneModes = IntArray(0)
 
         try {
             val info = Camera2CameraInfo.from(cam.cameraInfo)
@@ -1000,12 +1342,14 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
         }
 
+        speedNames.clear()
+        speedNames.add("QUAL")
+        speedNames.add("FAST")
         try {
-            if (cam.cameraInfo.isZslSupported && !speedNames.contains("ZSL")) {
-                speedNames.add("ZSL")
-            }
+            if (cam.cameraInfo.isZslSupported) speedNames.add("ZSL")
         } catch (e: Exception) {
         }
+        if (speedIndex >= speedNames.size) speedIndex = 0
 
         val ev = cam.cameraInfo.exposureState
         if (ev.isExposureCompensationSupported) {
@@ -1051,6 +1395,12 @@ class MainActivity : AppCompatActivity() {
         bokehNames.add("RADIAL")
         if (hasFocus) bokehNames.add("DEPTH")
 
+        if (bracketIndex >= bracketModes.size) bracketIndex = 0
+        if (bracket1Index >= bracket1Modes.size) bracket1Index = 0
+        if (bracket2Index >= bracket2Modes.size) bracket2Index = 0
+        if (bokehIndex >= bokehNames.size) bokehIndex = 0
+        if (awbIndex >= awbList.size) awbIndex = 0
+
         if (hasManual) {
             addButton("ISO") { select("ISO") }
             addButton("SHUTTER") { select("SHUTTER") }
@@ -1060,7 +1410,7 @@ class MainActivity : AppCompatActivity() {
         if (hasAeLock) addButton("AE") {
             if (manualIso != null) {
                 Toast.makeText(
-                    this, "Tap AUTO first. Manual ISO/SHUTTER overrides AE.", Toast.LENGTH_SHORT
+                    this, "Tap RESET first. Manual ISO/SHUTTER overrides AE.", Toast.LENGTH_SHORT
                 ).show()
             } else {
                 aeLock = !aeLock
@@ -1217,20 +1567,12 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
         }
-        addButton("AUTO") { resetAuto() }
+        updateBottomRow()
         refreshButtons()
     }
 
     private fun addButton(name: String, onClick: () -> Unit) {
-        val b = Button(this).apply {
-            text = name
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(dp(14), 0, dp(14), 0)
-            setOnClickListener { onClick() }
-        }
+        val b = styledButton(name, onClick)
         val lp = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
         ).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) }
@@ -1282,6 +1624,11 @@ class MainActivity : AppCompatActivity() {
             }
             b.setBackgroundColor(Color.parseColor(color))
         }
+        bwBtn.text = if (bwOn) "B&W ON" else "B&W"
+        bwBtn.setBackgroundColor(Color.parseColor(if (bwOn) "#2E7D32" else "#444444"))
+        for ((i, b) in lensBtns.withIndex()) {
+            b.setBackgroundColor(Color.parseColor(if (i == lensIndex) "#EF6C00" else "#444444"))
+        }
     }
 
     private fun select(name: String) {
@@ -1327,22 +1674,6 @@ class MainActivity : AppCompatActivity() {
         refreshButtons()
     }
 
-    private fun resetAuto() {
-        manualIso = null
-        manualShutter = null
-        manualFocus = null
-        aeLock = false
-        evIndex = 0
-        active = null
-        panel.visibility = View.GONE
-        applyOptions()
-        try {
-            camera?.cameraControl?.setExposureCompensationIndex(0)
-        } catch (e: Exception) {
-        }
-        refreshButtons()
-    }
-
     private fun applyOptions() {
         val cam = camera ?: return
         try {
@@ -1367,12 +1698,15 @@ class MainActivity : AppCompatActivity() {
                     CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF
                 )
                 b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+            } else {
+                b.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
             }
 
             val awb = awbList.getOrElse(awbIndex) { CameraMetadata.CONTROL_AWB_MODE_AUTO }
-            if (awb != CameraMetadata.CONTROL_AWB_MODE_AUTO) {
-                b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awb)
-            }
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awb)
 
             if (lookIndex != 0) {
                 b.setCaptureRequestOption(
@@ -1556,10 +1890,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val bokehMode = bokehNames[bokehIndex]
-        if (colorIndex != 0 || bokehMode != "OFF") {
+        if (colorIndex != 0 || bokehMode != "OFF" || bwOn) {
             if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
                 Toast.makeText(
-                    this, "COLOR and BOKEH need JPEG. Tap FORMAT to switch to JPEG.", Toast.LENGTH_LONG
+                    this,
+                    "COLOR, BOKEH and B&W need JPEG. Tap FORMAT to switch to JPEG.",
+                    Toast.LENGTH_LONG
                 ).show()
                 return
             }
@@ -1579,6 +1915,7 @@ class MainActivity : AppCompatActivity() {
                         if (bokehMode == "RADIAL") 1 else 0,
                         apertureStrength(),
                         colorIndex,
+                        bwOn,
                         stamp
                     )
                 } else {
@@ -1622,7 +1959,7 @@ class MainActivity : AppCompatActivity() {
         fun next() {
             if (i >= stops.size) {
                 restore()
-                startProcess(temps, 2, apertureStrength(), colorIndex, stamp)
+                startProcess(temps, 2, apertureStrength(), colorIndex, bwOn, stamp)
                 return
             }
             manualFocus = stops[i]
@@ -1652,13 +1989,14 @@ class MainActivity : AppCompatActivity() {
         bokeh: Int,
         strength: Float,
         color: Int,
+        mono: Boolean,
         stamp: String
     ) {
         merging = true
         showBusy("Processing...")
         Thread {
             val msg: String = try {
-                val bmp = Merger.process(files, bokeh, strength, color) { s ->
+                val bmp = Merger.process(files, bokeh, strength, color, mono) { s ->
                     runOnUiThread { showBusy(s) }
                 }
                 val deg = orientationDegrees(files[0].path)
@@ -1895,14 +2233,16 @@ class MainActivity : AppCompatActivity() {
         stamp: String
     ) {
         merging = true
+        val mono = bwOn
         showBusy("Merging ${files.size} shots...\nplease wait, this can take up to a minute")
         Thread {
             val msg: String = try {
-                val merged = when {
+                val merged0 = when {
                     expCount > 0 && focCount > 0 -> Merger.combined(files.chunked(expCount))
                     expCount > 0 -> Merger.hdr(files)
                     else -> Merger.focusStack(files)
                 }
+                val merged = if (mono) Merger.toMono(merged0) else merged0
                 val deg = orientationDegrees(files[0].path)
                 val out = if (deg != 0) {
                     val m = Matrix()
