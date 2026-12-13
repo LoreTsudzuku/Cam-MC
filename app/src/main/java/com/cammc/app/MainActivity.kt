@@ -2,20 +2,15 @@ package com.cammc.app
 
 import android.Manifest
 import android.content.ContentValues
-import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.BitmapRegionDecoder
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Rect
-import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
@@ -31,15 +26,15 @@ import android.util.Range
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -73,845 +68,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 import kotlin.math.sqrt
-
-class GridView(context: Context) : View(context) {
-    var mode = 1
-    private val paint = Paint().apply {
-        color = Color.argb(170, 255, 255, 255)
-        strokeWidth = 2f
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        when (mode) {
-            1 -> lines(canvas, w, h, floatArrayOf(1f / 3f, 2f / 3f))
-            2 -> lines(canvas, w, h, floatArrayOf(0.382f, 0.618f))
-            3 -> {
-                canvas.drawLine(0f, 0f, w, h, paint)
-                canvas.drawLine(w, 0f, 0f, h, paint)
-                canvas.drawLine(w / 2, 0f, w / 2, h, paint)
-                canvas.drawLine(0f, h / 2, w, h / 2, paint)
-            }
-        }
-    }
-
-    private fun lines(canvas: Canvas, w: Float, h: Float, f: FloatArray) {
-        for (x in f) {
-            canvas.drawLine(w * x, 0f, w * x, h, paint)
-            canvas.drawLine(0f, h * x, w, h * x, paint)
-        }
-    }
-}
-
-class ShutterView(context: Context) : View(context) {
-    var busy: Boolean = false
-        set(value) {
-            field = value
-            invalidate()
-        }
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.WHITE
-    }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-    }
-
-    override fun setPressed(pressed: Boolean) {
-        super.setPressed(pressed)
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height / 2f
-        val r = min(width, height) / 2f
-        val sw = r * 0.09f
-        ringPaint.strokeWidth = sw
-        val outer = r - sw
-        canvas.drawCircle(cx, cy, outer, ringPaint)
-        val inner = when {
-            busy -> outer * 0.62f
-            isPressed -> outer * 0.70f
-            else -> outer * 0.80f
-        }
-        fillPaint.color = if (busy) Color.parseColor("#8A8A8A") else Color.WHITE
-        canvas.drawCircle(cx, cy, inner, fillPaint)
-    }
-}
-
-class StatusCircle(context: Context) : View(context) {
-    private var state = 0
-    private var label = ""
-    private var angle = 0f
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.argb(150, 255, 255, 255)
-    }
-    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#EF6C00")
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textAlign = Paint.Align.CENTER
-        isFakeBoldText = true
-    }
-
-    fun setIdle() {
-        state = 0
-        label = ""
-        invalidate()
-    }
-
-    fun setBusy(text: String) {
-        state = 1
-        label = text
-        invalidate()
-    }
-
-    fun setDone() {
-        state = 2
-        label = ""
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height / 2f
-        val r = min(width, height) / 2f
-        val sw = r * 0.09f
-        val rad = r - sw
-        ringPaint.strokeWidth = sw
-        arcPaint.strokeWidth = sw * 1.5f
-        canvas.drawCircle(cx, cy, rad, ringPaint)
-        when (state) {
-            1 -> {
-                angle = (angle + 8f) % 360f
-                canvas.drawArc(
-                    RectF(cx - rad, cy - rad, cx + rad, cy + rad),
-                    angle, 100f, false, arcPaint
-                )
-                if (label.isNotEmpty()) {
-                    textPaint.textSize = rad * 0.52f
-                    textPaint.color = Color.WHITE
-                    val ty = cy - (textPaint.descent() + textPaint.ascent()) / 2f
-                    canvas.drawText(label, cx, ty, textPaint)
-                }
-                postInvalidateOnAnimation()
-            }
-            2 -> {
-                textPaint.textSize = rad * 0.95f
-                textPaint.color = Color.parseColor("#66BB6A")
-                val ty = cy - (textPaint.descent() + textPaint.ascent()) / 2f
-                canvas.drawText("✓", cx, ty, textPaint)
-            }
-        }
-    }
-}
-
-class RingScroll(context: Context) : HorizontalScrollView(context) {
-    private val dens = context.resources.displayMetrics.density
-    private var touching = false
-    private var lastIdx = -1
-    private val snapper = Runnable { snapNow() }
-
-    init {
-        isHorizontalScrollBarEnabled = false
-        overScrollMode = View.OVER_SCROLL_NEVER
-    }
-
-    private fun content(): LinearLayout? = getChildAt(0) as? LinearLayout
-
-    fun refresh() {
-        post {
-            scrollTo(0, 0)
-            applyEffect()
-        }
-    }
-
-    fun centerOn(v: View) {
-        smoothScrollTo(max(0, v.left + v.width / 2 - width / 2), 0)
-    }
-
-    private fun applyEffect(): Int {
-        val c = content() ?: return -1
-        if (width == 0) return -1
-        val center = scrollX + width / 2f
-        val half = width / 2f
-        var nearest = -1
-        var best = Float.MAX_VALUE
-        for (i in 0 until c.childCount) {
-            val v = c.getChildAt(i)
-            val vc = v.left + v.width / 2f
-            val dist = abs(vc - center)
-            if (dist < best) {
-                best = dist
-                nearest = i
-            }
-            val a = (dist / half).coerceIn(0f, 1f)
-            val s = 1f - 0.30f * a * a
-            v.scaleX = s
-            v.scaleY = s
-            v.alpha = (1f - 0.9f * a * a).coerceIn(0.1f, 1f)
-            v.translationY = a * a * 9f * dens
-        }
-        return nearest
-    }
-
-    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        super.onLayout(changed, l, t, r, b)
-        val c = content()
-        if (c != null && c.childCount > 0 && width > 0) {
-            val fw = c.getChildAt(0).width
-            val lw = c.getChildAt(c.childCount - 1).width
-            val pl = max(0, width / 2 - fw / 2)
-            val pr = max(0, width / 2 - lw / 2)
-            if (c.paddingLeft != pl || c.paddingRight != pr) {
-                post { c.setPadding(pl, 0, pr, 0) }
-            }
-        }
-        lastIdx = applyEffect()
-    }
-
-    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
-        super.onScrollChanged(l, t, oldl, oldt)
-        val idx = applyEffect()
-        if (idx != lastIdx) {
-            lastIdx = idx
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
-        if (!touching) scheduleSnap()
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                touching = true
-                removeCallbacks(snapper)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                touching = false
-                scheduleSnap()
-            }
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
-    private fun scheduleSnap() {
-        removeCallbacks(snapper)
-        postDelayed(snapper, 100)
-    }
-
-    private fun snapNow() {
-        if (touching) return
-        val c = content() ?: return
-        if (c.childCount == 0) return
-        val center = scrollX + width / 2f
-        var target = scrollX
-        var best = Float.MAX_VALUE
-        for (i in 0 until c.childCount) {
-            val v = c.getChildAt(i)
-            val vc = v.left + v.width / 2f
-            val d = abs(vc - center)
-            if (d < best) {
-                best = d
-                target = (vc - width / 2f).toInt()
-            }
-        }
-        if (abs(target - scrollX) > 2) smoothScrollTo(max(0, target), 0)
-    }
-}
-
-object Merger {
-    private const val SMALL_SIDE = 1200
-    private const val STRIP_PX = 1_000_000
-    private const val HALO = 18
-
-    class Pic(val px: IntArray, val w: Int, val h: Int)
-
-    private class Depth(
-        val m: FloatArray,
-        val smalls: List<Pic>,
-        val subject: Int
-    )
-
-    private class Src(path: String) {
-        private val dec: BitmapRegionDecoder = BitmapRegionDecoder.newInstance(path, false)!!
-        val w: Int = dec.width
-        val h: Int = dec.height
-
-        fun rows(y0: Int, y1: Int): IntArray {
-            val opts = BitmapFactory.Options()
-            opts.inPreferredConfig = Bitmap.Config.ARGB_8888
-            val bmp = dec.decodeRegion(Rect(0, y0, w, y1), opts)
-                ?: throw IllegalStateException("Cannot read image")
-            val px = IntArray(bmp.width * bmp.height)
-            bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-            bmp.recycle()
-            return px
-        }
-
-        fun close() {
-            try {
-                dec.recycle()
-            } catch (e: Exception) {
-            }
-        }
-    }
-
-    private fun stripRows(w: Int): Int = max(64, STRIP_PX / w)
-
-    private fun decodeMax(path: String, maxSide: Int): Pic {
-        val bounds = BitmapFactory.Options()
-        bounds.inJustDecodeBounds = true
-        BitmapFactory.decodeFile(path, bounds)
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSide) sample *= 2
-        val opts = BitmapFactory.Options()
-        opts.inSampleSize = sample
-        val bmp = BitmapFactory.decodeFile(path, opts)
-            ?: throw IllegalStateException("Cannot read image")
-        val w = bmp.width
-        val h = bmp.height
-        val px = IntArray(w * h)
-        bmp.getPixels(px, 0, w, 0, 0, w, h)
-        bmp.recycle()
-        return Pic(px, w, h)
-    }
-
-    private fun gray(p: Int): Int =
-        (((p shr 16) and 255) * 3 + ((p shr 8) and 255) * 6 + (p and 255)) / 10
-
-    private fun contrast(px: IntArray, w: Int, h: Int, out: FloatArray) {
-        java.util.Arrays.fill(out, 0f)
-        for (y in 1 until h - 1) {
-            for (x in 1 until w - 1) {
-                val i = y * w + x
-                val l = 4 * gray(px[i]) - gray(px[i - 1]) - gray(px[i + 1]) -
-                    gray(px[i - w]) - gray(px[i + w])
-                out[i] = abs(l).toFloat()
-            }
-        }
-    }
-
-    private fun boxBlur(a: FloatArray, t: FloatArray, w: Int, h: Int, r: Int) {
-        val k = (2 * r + 1).toFloat()
-        for (y in 0 until h) {
-            val row = y * w
-            var sum = 0f
-            for (x in -r..r) sum += a[row + x.coerceIn(0, w - 1)]
-            for (x in 0 until w) {
-                t[row + x] = sum / k
-                val add = (x + r + 1).coerceAtMost(w - 1)
-                val rem = (x - r).coerceAtLeast(0)
-                sum += a[row + add] - a[row + rem]
-            }
-        }
-        for (x in 0 until w) {
-            var sum = 0f
-            for (y in -r..r) sum += t[y.coerceIn(0, h - 1) * w + x]
-            for (y in 0 until h) {
-                a[y * w + x] = sum / k
-                val add = (y + r + 1).coerceAtMost(h - 1)
-                val rem = (y - r).coerceAtLeast(0)
-                sum += t[add * w + x] - t[rem * w + x]
-            }
-        }
-    }
-
-    // ---------- strip based merging (full resolution, low memory) ----------
-
-    private fun stackStrip(pics: List<IntArray>, w: Int, rows: Int): IntArray {
-        val n = w * rows
-        val result = pics[0].copyOf()
-        val best = FloatArray(n)
-        val s = FloatArray(n)
-        val t = FloatArray(n)
-        contrast(pics[0], w, rows, s)
-        boxBlur(s, t, w, rows, 3)
-        System.arraycopy(s, 0, best, 0, n)
-        for (k in 1 until pics.size) {
-            val p = pics[k]
-            contrast(p, w, rows, s)
-            boxBlur(s, t, w, rows, 3)
-            for (i in 0 until n) {
-                if (s[i] > best[i]) {
-                    best[i] = s[i]
-                    result[i] = p[i]
-                }
-            }
-        }
-        return result
-    }
-
-    private fun hdrStrip(pics: List<IntArray>, w: Int, rows: Int): IntArray {
-        val n = w * rows
-        val accR = FloatArray(n)
-        val accG = FloatArray(n)
-        val accB = FloatArray(n)
-        val accW = FloatArray(n)
-        val wt = FloatArray(n)
-        val t = FloatArray(n)
-        for (pic in pics) {
-            contrast(pic, w, rows, wt)
-            for (i in 0 until n) {
-                val p = pic[i]
-                val r = (p shr 16) and 255
-                val g = (p shr 8) and 255
-                val b = p and 255
-                val lum = (r * 3 + g * 6 + b) / 2550f
-                val d = lum - 0.5f
-                wt[i] = exp(-(d * d) / 0.08f) * (0.1f + min(1f, wt[i] / 48f))
-            }
-            boxBlur(wt, t, w, rows, 8)
-            for (i in 0 until n) {
-                val p = pic[i]
-                val wi = wt[i] + 1e-6f
-                accR[i] += wi * ((p shr 16) and 255)
-                accG[i] += wi * ((p shr 8) and 255)
-                accB[i] += wi * (p and 255)
-                accW[i] += wi
-            }
-        }
-        val out = IntArray(n)
-        for (i in 0 until n) {
-            val r = (accR[i] / accW[i]).toInt().coerceIn(0, 255)
-            val g = (accG[i] / accW[i]).toInt().coerceIn(0, 255)
-            val b = (accB[i] / accW[i]).toInt().coerceIn(0, 255)
-            out[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        return out
-    }
-
-    private fun monoInPlace(px: IntArray) {
-        for (i in px.indices) {
-            val p = px[i]
-            val y = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 151 + (p and 255) * 28) shr 8
-            px[i] = (255 shl 24) or (y shl 16) or (y shl 8) or y
-        }
-    }
-
-    private fun colorize(px: IntArray, w: Int, h: Int, level: Int) {
-        val sat = if (level == 1) 0.90f else 0.80f
-        val skin = if (level == 1) 0.95f else 0.88f
-        val amt = if (level == 1) 0.45f else 0.70f
-        val n = w * h
-        val yb = FloatArray(n)
-        for (i in 0 until n) {
-            val p = px[i]
-            yb[i] = ((p shr 16) and 255) * 0.299f + ((p shr 8) and 255) * 0.587f +
-                (p and 255) * 0.114f
-        }
-        val t = FloatArray(n)
-        boxBlur(yb, t, w, h, 2)
-        for (i in 0 until n) {
-            val p = px[i]
-            var r = ((p shr 16) and 255).toFloat()
-            var g = ((p shr 8) and 255).toFloat()
-            var b = (p and 255).toFloat()
-            val y0 = r * 0.299f + g * 0.587f + b * 0.114f
-            val d = (y0 - yb[i]) * amt
-            r += d
-            g += d
-            b += d
-            val y1 = y0 + d
-            var s = sat
-            if (r >= g && g >= b && r > b + 1f) {
-                val hue = 60f * (g - b) / (r - b)
-                if (hue < 60f) {
-                    val wgt = if (hue <= 40f) 1f else (60f - hue) / 20f
-                    s *= 1f - (1f - skin) * wgt
-                }
-            }
-            r = (y1 + (r - y1) * s).coerceIn(0f, 255f)
-            g = (y1 + (g - y1) * s).coerceIn(0f, 255f)
-            b = (y1 + (b - y1) * s).coerceIn(0f, 255f)
-            px[i] = (255 shl 24) or (r.toInt() shl 16) or (g.toInt() shl 8) or b.toInt()
-        }
-    }
-
-    private fun finishPx(px: IntArray, w: Int, rows: Int, color: Int, mono: Boolean) {
-        if (color != 0) colorize(px, w, rows, color)
-        if (mono) monoInPlace(px)
-    }
-
-    fun merge(
-        groups: List<List<File>>,
-        color: Int,
-        mono: Boolean,
-        progress: (String) -> Unit
-    ): Bitmap {
-        val srcs = HashMap<String, Src>()
-        try {
-            for (g in groups) {
-                for (f in g) srcs[f.path] = Src(f.path)
-            }
-            val first = srcs[groups[0][0].path]!!
-            val w = first.w
-            val h = first.h
-            for (s in srcs.values) {
-                if (s.w != w || s.h != h) throw IllegalStateException("Size mismatch")
-            }
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val sr = stripRows(w)
-            var y0 = 0
-            while (y0 < h) {
-                val y1 = min(h, y0 + sr)
-                val ey0 = max(0, y0 - HALO)
-                val ey1 = min(h, y1 + HALO)
-                val rows = ey1 - ey0
-                val perGroup = ArrayList<IntArray>()
-                for (g in groups) {
-                    val pics = ArrayList<IntArray>()
-                    for (f in g) pics.add(srcs[f.path]!!.rows(ey0, ey1))
-                    perGroup.add(if (pics.size > 1) hdrStrip(pics, w, rows) else pics[0])
-                }
-                val px = if (perGroup.size > 1) stackStrip(perGroup, w, rows) else perGroup[0]
-                finishPx(px, w, rows, color, mono)
-                out.setPixels(px, (y0 - ey0) * w, w, 0, y0, w, y1 - y0)
-                progress("${y1 * 100 / h}%")
-                y0 = y1
-            }
-            return out
-        } finally {
-            for (s in srcs.values) s.close()
-        }
-    }
-
-    // ---------- bokeh ----------
-
-    private fun radialMask(w: Int, h: Int): FloatArray {
-        val m = FloatArray(w * h)
-        val diag = sqrt((w * w + h * h).toFloat()) / 2f
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val dx = x - w / 2f
-                val dy = y - h / 2f
-                val d = sqrt(dx * dx + dy * dy) / diag
-                val t = ((d - 0.28f) / 0.5f).coerceIn(0f, 1f)
-                m[y * w + x] = t * t * (3f - 2f * t)
-            }
-        }
-        return m
-    }
-
-    private fun guidedFilter(
-        g: FloatArray,
-        p: FloatArray,
-        w: Int,
-        h: Int,
-        r: Int,
-        eps: Float
-    ): FloatArray {
-        val n = w * h
-        val t = FloatArray(n)
-        val meanG = g.copyOf()
-        boxBlur(meanG, t, w, h, r)
-        val meanP = p.copyOf()
-        boxBlur(meanP, t, w, h, r)
-        val corrG = FloatArray(n)
-        for (i in 0 until n) corrG[i] = g[i] * g[i]
-        boxBlur(corrG, t, w, h, r)
-        val corrGP = FloatArray(n)
-        for (i in 0 until n) corrGP[i] = g[i] * p[i]
-        boxBlur(corrGP, t, w, h, r)
-        val a = FloatArray(n)
-        val b = FloatArray(n)
-        for (i in 0 until n) {
-            val varG = corrG[i] - meanG[i] * meanG[i]
-            val cov = corrGP[i] - meanG[i] * meanP[i]
-            val ai = cov / (varG + eps)
-            a[i] = ai
-            b[i] = meanP[i] - ai * meanG[i]
-        }
-        boxBlur(a, t, w, h, r)
-        boxBlur(b, t, w, h, r)
-        val q = FloatArray(n)
-        for (i in 0 until n) q[i] = a[i] * g[i] + b[i]
-        return q
-    }
-
-    private fun depthMask(files: List<File>, sx: Float, sy: Float, edge: Float): Depth {
-        val smalls = files.map { decodeMax(it.path, SMALL_SIDE) }
-        val w = smalls[0].w
-        val h = smalls[0].h
-        val n = w * h
-        val t = FloatArray(n)
-        val sharp = ArrayList<FloatArray>()
-        for (p in smalls) {
-            if (p.w != w || p.h != h) throw IllegalStateException("Size mismatch")
-            val s = FloatArray(n)
-            contrast(p.px, w, h, s)
-            boxBlur(s, t, w, h, 3)
-            sharp.add(s)
-        }
-        val d = FloatArray(n)
-        val conf = FloatArray(n)
-        for (i in 0 until n) {
-            var tot = 1f
-            var acc = 0f
-            for (k in sharp.indices) {
-                val v = sharp[k][i]
-                val vv = v * v
-                tot += vv
-                acc += k * vv
-            }
-            d[i] = acc / tot
-            conf[i] = tot / (tot + 300f)
-        }
-
-        // spread depth from textured areas into flat areas
-        val dc = FloatArray(n)
-        for (i in 0 until n) dc[i] = d[i] * conf[i]
-        boxBlur(dc, t, w, h, 8)
-        val cs = conf.copyOf()
-        boxBlur(cs, t, w, h, 8)
-        for (i in 0 until n) {
-            d[i] = if (cs[i] > 0.03f) dc[i] / cs[i] else d[i]
-        }
-
-        // depth of the subject around the chosen point
-        val cx = (sx * w).toInt().coerceIn(0, w - 1)
-        val cy = (sy * h).toInt().coerceIn(0, h - 1)
-        val rx = maxOf(4, w * 5 / 100)
-        val ry = maxOf(4, h * 5 / 100)
-        var sum = 0f
-        var cnt = 0f
-        for (y in (cy - ry).coerceAtLeast(0)..(cy + ry).coerceAtMost(h - 1)) {
-            for (x in (cx - rx).coerceAtLeast(0)..(cx + rx).coerceAtMost(w - 1)) {
-                val i = y * w + x
-                val wt = conf[i] + 0.02f
-                sum += d[i] * wt
-                cnt += wt
-            }
-        }
-        val ds = if (cnt > 0f) sum / cnt else 1f
-        val subj = Math.round(ds).coerceIn(0, files.size - 1)
-
-        // hard cutoff: subject area gets no blur at all
-        val m = FloatArray(n)
-        val lo = 0.22f
-        val hi = 0.85f
-        for (i in 0 until n) {
-            val x = ((abs(d[i] - ds) - lo) / (hi - lo)).coerceIn(0f, 1f)
-            m[i] = x * x * (3f - 2f * x)
-        }
-
-        // snap mask edges onto the real edges of the photo
-        val guide = FloatArray(n)
-        val base = smalls[subj]
-        for (i in 0 until n) guide[i] = gray(base.px[i]) / 255f
-        val r = (3 + 7 * (1f - edge)).toInt()
-        val eps = 0.0003f + 0.01f * (1f - edge) * (1f - edge)
-        val q = guidedFilter(guide, m, w, h, r, eps)
-        for (i in 0 until n) {
-            val x = ((q[i] - 0.2f) / 0.6f).coerceIn(0f, 1f)
-            q[i] = x * x * (3f - 2f * x)
-        }
-        return Depth(q, smalls, subj)
-    }
-
-    private fun bokehBlur(src: Pic, m: FloatArray, rMax: Float): IntArray {
-        val w = src.w
-        val h = src.h
-        val n = w * h
-        val px = src.px
-        val kCount = 48
-        val rots = 8
-        val tabX = FloatArray(rots * kCount)
-        val tabY = FloatArray(rots * kCount)
-        val tabR = FloatArray(kCount)
-        for (rot in 0 until rots) {
-            for (k in 0 until kCount) {
-                val rr = sqrt((k + 0.5f) / kCount)
-                val ang = k * 2.39996323f + rot * 0.7853982f / 1.7f
-                tabX[rot * kCount + k] = rr * cos(ang)
-                tabY[rot * kCount + k] = rr * sin(ang)
-                tabR[k] = rr
-            }
-        }
-        val rad = FloatArray(n)
-        for (i in 0 until n) rad[i] = m[i] * rMax
-        val out = IntArray(n)
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val i = y * w + x
-                val r = rad[i]
-                if (r < 1.2f) {
-                    out[i] = px[i]
-                    continue
-                }
-                val rot = (x * 7 + y * 13) and 7
-                val tb = rot * kCount
-                var sr = 0f
-                var sg = 0f
-                var sb = 0f
-                var sw = 0f
-                for (k in 0 until kCount) {
-                    val sx = (x + tabX[tb + k] * r).toInt().coerceIn(0, w - 1)
-                    val sy = (y + tabY[tb + k] * r).toInt().coerceIn(0, h - 1)
-                    val si = sy * w + sx
-                    val p = px[si]
-                    val pr = (p shr 16) and 255
-                    val pg = (p shr 8) and 255
-                    val pb = p and 255
-                    val lum = (pr * 3 + pg * 6 + pb) / 2550f
-                    val hl = ((lum - 0.65f) / 0.35f).coerceIn(0f, 1f)
-                    var wt = 1f + 14f * hl * hl
-                    if (rad[si] < tabR[k] * r * 0.5f) wt *= 0.06f
-                    sr += wt * pr
-                    sg += wt * pg
-                    sb += wt * pb
-                    sw += wt
-                }
-                val rr = (sr / sw).toInt().coerceIn(0, 255)
-                val gg = (sg / sw).toInt().coerceIn(0, 255)
-                val bb = (sb / sw).toInt().coerceIn(0, 255)
-                out[i] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
-            }
-        }
-        return out
-    }
-
-    private fun bil(c00: Int, c10: Int, c01: Int, c11: Int, fx: Float, fy: Float): Float =
-        (c00 * (1f - fx) + c10 * fx) * (1f - fy) + (c01 * (1f - fx) + c11 * fx) * fy
-
-    private fun compositeStrip(
-        px: IntArray,
-        w: Int,
-        rows: Int,
-        y0: Int,
-        fullH: Int,
-        blur: IntArray,
-        bw: Int,
-        bh: Int,
-        m: FloatArray
-    ) {
-        val xi0 = IntArray(w)
-        val xi1 = IntArray(w)
-        val xt = FloatArray(w)
-        for (x in 0 until w) {
-            val fx = if (w > 1) x * (bw - 1f) / (w - 1f) else 0f
-            val a = fx.toInt().coerceIn(0, bw - 1)
-            xi0[x] = a
-            xi1[x] = min(a + 1, bw - 1)
-            xt[x] = fx - a
-        }
-        for (r in 0 until rows) {
-            val y = y0 + r
-            val fy = if (fullH > 1) y * (bh - 1f) / (fullH - 1f) else 0f
-            val ya = fy.toInt().coerceIn(0, bh - 1)
-            val yb = min(ya + 1, bh - 1)
-            val ty = fy - ya
-            val ra = ya * bw
-            val rb = yb * bw
-            for (x in 0 until w) {
-                val a0 = ra + xi0[x]
-                val a1 = ra + xi1[x]
-                val b0 = rb + xi0[x]
-                val b1 = rb + xi1[x]
-                val fx = xt[x]
-                val mt = m[a0] * (1f - fx) + m[a1] * fx
-                val mb = m[b0] * (1f - fx) + m[b1] * fx
-                val mm = mt * (1f - ty) + mb * ty
-                val al = (mm * 1.6f).coerceIn(0f, 1f)
-                if (al <= 0.003f) continue
-                val sp = px[r * w + x]
-                val p00 = blur[a0]
-                val p10 = blur[a1]
-                val p01 = blur[b0]
-                val p11 = blur[b1]
-                val br = bil((p00 shr 16) and 255, (p10 shr 16) and 255,
-                    (p01 shr 16) and 255, (p11 shr 16) and 255, fx, ty)
-                val bg = bil((p00 shr 8) and 255, (p10 shr 8) and 255,
-                    (p01 shr 8) and 255, (p11 shr 8) and 255, fx, ty)
-                val bb = bil(p00 and 255, p10 and 255, p01 and 255, p11 and 255, fx, ty)
-                val sr = (sp shr 16) and 255
-                val sg = (sp shr 8) and 255
-                val sb = sp and 255
-                val rr = (sr * (1f - al) + br * al).toInt().coerceIn(0, 255)
-                val gg = (sg * (1f - al) + bg * al).toInt().coerceIn(0, 255)
-                val bl = (sb * (1f - al) + bb * al).toInt().coerceIn(0, 255)
-                px[r * w + x] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bl
-            }
-        }
-    }
-
-    fun process(
-        files: List<File>,
-        bokeh: Int,
-        strength: Float,
-        color: Int,
-        mono: Boolean,
-        sx: Float,
-        sy: Float,
-        edge: Float,
-        progress: (String) -> Unit
-    ): Bitmap {
-        var baseFile: File = files[0]
-        var smallPic: Pic? = null
-        var maskArr: FloatArray? = null
-        if (bokeh == 2) {
-            progress("...")
-            val d = depthMask(files, sx, sy, edge)
-            baseFile = files[d.subject]
-            smallPic = d.smalls[d.subject]
-            maskArr = d.m
-        } else if (bokeh == 1) {
-            val sp = decodeMax(files[0].path, SMALL_SIDE)
-            smallPic = sp
-            maskArr = radialMask(sp.w, sp.h)
-        }
-        val small = smallPic
-        val mask = maskArr
-        var blurred: IntArray? = null
-        if (small != null && mask != null) {
-            val rMax = maxOf(small.w, small.h) * 0.06f * strength
-            if (rMax >= 1.2f) {
-                progress("...")
-                blurred = bokehBlur(small, mask, rMax)
-            }
-        }
-        val blur = blurred
-        val src = Src(baseFile.path)
-        try {
-            val w = src.w
-            val h = src.h
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val sr = stripRows(w)
-            var y0 = 0
-            while (y0 < h) {
-                val y1 = min(h, y0 + sr)
-                val ey0 = max(0, y0 - HALO)
-                val ey1 = min(h, y1 + HALO)
-                val rows = ey1 - ey0
-                val px = src.rows(ey0, ey1)
-                if (blur != null && small != null && mask != null) {
-                    compositeStrip(px, w, rows, ey0, h, blur, small.w, small.h, mask)
-                }
-                finishPx(px, w, rows, color, mono)
-                out.setPixels(px, (y0 - ey0) * w, w, 0, y0, w, y1 - y0)
-                progress("${y1 * 100 / h}%")
-                y0 = y1
-            }
-            return out
-        } finally {
-            src.close()
-        }
-    }
-}
 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
@@ -923,6 +82,7 @@ class MainActivity : AppCompatActivity() {
         val label: String
     )
 
+    private lateinit var sfx: SoundFx
     private lateinit var rootView: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var frame: FrameLayout
@@ -934,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seek: SeekBar
     private lateinit var shutterBtn: ShutterView
     private lateinit var statusCircle: StatusCircle
+    private lateinit var bottomRow: LinearLayout
     private lateinit var bwBtn: Button
     private lateinit var zoomBtn: Button
     private lateinit var resetBtn: Button
@@ -979,6 +140,7 @@ class MainActivity : AppCompatActivity() {
     private var manualFocus: Float? = null
     private var aeLock = false
     private var evIndex = 0
+    private var evHint = false
 
     private val ratioNames = listOf("4:3", "3:2", "16:9", "1:1", "CUSTOM")
     private val ratioValues = listOf(3f / 4f, 2f / 3f, 9f / 16f, 1f, 0.75f)
@@ -1002,6 +164,7 @@ class MainActivity : AppCompatActivity() {
     private var merging = false
     private var capturing = false
 
+    private var soundOn = true
     private var bwOn = false
     private val colorNames = listOf("OFF", "SOFT", "NATURAL")
     private var colorIndex = 0
@@ -1084,33 +247,49 @@ class MainActivity : AppCompatActivity() {
             else cornerRadius = dp(radiusDp).toFloat()
         }
 
+    private fun glass(tint: Int?, round: Boolean, hDp: Int, rDp: Int = 22): Drawable =
+        Glass.drawable(resources.displayMetrics.density, tint, round, hDp, rDp)
+
+    private fun panelBg(): Drawable = GradientDrawable().apply {
+        setColor(Color.argb(150, 12, 12, 14))
+        cornerRadius = dp(18).toFloat()
+        setStroke(dp(1), Color.argb(70, 255, 255, 255))
+    }
+
     private fun pillButton(text: String): Button = Button(this).apply {
         this.text = text
         textSize = 12f
         setTextColor(Color.WHITE)
+        setShadowLayer(3f, 0f, 1f, Color.argb(120, 0, 0, 0))
         minWidth = 0
         minimumWidth = 0
         minHeight = 0
         minimumHeight = 0
         setPadding(dp(16), 0, dp(16), 0)
-        background = bg("#444444", false)
+        background = glass(null, false, 40)
         stateListAnimator = null
+        Glass.pressable(this)
     }
 
-    private fun roundButton(text: String, textSp: Float, onClick: () -> Unit): Button =
+    private fun roundButton(text: String, textSp: Float, hDp: Int, onClick: () -> Unit): Button =
         Button(this).apply {
             this.text = text
             textSize = textSp
             setAllCaps(false)
             setTextColor(Color.WHITE)
+            setShadowLayer(3f, 0f, 1f, Color.argb(120, 0, 0, 0))
             minWidth = 0
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
             setPadding(0, 0, 0, 0)
-            background = bg("#444444", true)
+            background = glass(null, true, hDp)
             stateListAnimator = null
-            setOnClickListener { onClick() }
+            Glass.pressable(this)
+            setOnClickListener {
+                sfx.tap()
+                onClick()
+            }
         }
 
     private fun positionMsg() {
@@ -1143,15 +322,52 @@ class MainActivity : AppCompatActivity() {
         msgView.text = text
         positionMsg()
         msgView.alpha = 0f
+        msgView.translationY = dp(10).toFloat()
         msgView.visibility = View.VISIBLE
-        msgView.animate().alpha(1f).setDuration(150).start()
+        msgView.animate().alpha(1f).translationY(0f).setDuration(200)
+            .setInterpolator(DecelerateInterpolator()).start()
         val r = Runnable {
-            msgView.animate().alpha(0f).setDuration(250)
+            msgView.animate().alpha(0f).translationY(dp(6).toFloat()).setDuration(240)
                 .withEndAction { msgView.visibility = View.GONE }
                 .start()
         }
         msgRunnable = r
         uiHandler.postDelayed(r, if (slow) 3800L else 2200L)
+    }
+
+    private fun openPanel() {
+        panel.animate().cancel()
+        if (panel.visibility != View.VISIBLE) {
+            panel.alpha = 0f
+            panel.translationY = -dp(14).toFloat()
+            panel.visibility = View.VISIBLE
+        }
+        panel.animate().alpha(1f).translationY(0f).setDuration(220)
+            .setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    private fun closePanel() {
+        panel.animate().cancel()
+        panel.animate().alpha(0f).translationY(-dp(10).toFloat()).setDuration(160)
+            .withEndAction { panel.visibility = View.GONE }
+            .start()
+    }
+
+    private fun runIntro() {
+        val d = dp(70).toFloat()
+        ring.translationY = -d
+        ring.alpha = 0f
+        ring.animate().translationY(0f).alpha(1f).setDuration(520)
+            .setInterpolator(DecelerateInterpolator(2f)).start()
+        val items = listOf<View>(bottomRow, statusCircle, shutterBtn, resetBtn)
+        for ((i, v) in items.withIndex()) {
+            v.translationY = d
+            v.alpha = 0f
+            v.postDelayed({
+                v.animate().translationY(0f).alpha(1f).setDuration(520)
+                    .setInterpolator(OvershootInterpolator(1.0f)).start()
+            }, 150L + i * 70L)
+        }
     }
 
     // ---------- progress circle ----------
@@ -1173,6 +389,7 @@ class MainActivity : AppCompatActivity() {
     private fun finishOk() {
         doneRunnable?.let { uiHandler.removeCallbacks(it) }
         statusCircle.setDone()
+        sfx.done()
         shutterBtn.isEnabled = true
         shutterBtn.busy = false
         val r = Runnable { statusCircle.setIdle() }
@@ -1233,6 +450,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        sfx = SoundFx(this)
+
         val root = FrameLayout(this)
         rootView = root
         root.setBackgroundColor(Color.BLACK)
@@ -1285,10 +504,10 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        bwBtn = roundButton("B&W", 11f) { toggleBw() }
-        zoomBtn = roundButton("1x", 13f) { toggleZoom() }
-        resetBtn = roundButton("RESET", 10f) { resetAll(true) }
-        resetBtn.background = bg("#C62828", true)
+        bwBtn = roundButton("B&W", 11f, 48) { toggleBw() }
+        zoomBtn = roundButton("1x", 13f, 52) { toggleZoom() }
+        resetBtn = roundButton("RESET", 10f, 54) { resetAll(true) }
+        resetBtn.background = glass(Color.parseColor("#C62828"), true, 54)
         lensBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -1309,6 +528,7 @@ class MainActivity : AppCompatActivity() {
             addView(midBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(lensBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         }
+        bottomRow = row
         root.addView(
             row,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(52)).apply {
@@ -1330,7 +550,11 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         ring = RingScroll(this).apply {
-            setBackgroundColor(Color.argb(110, 0, 0, 0))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.argb(170, 0, 0, 0), Color.argb(60, 0, 0, 0))
+            )
+            onTick = { sfx.tick() }
             addView(
                 bar,
                 FrameLayout.LayoutParams(
@@ -1358,8 +582,8 @@ class MainActivity : AppCompatActivity() {
 
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(110, 0, 0, 0))
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = panelBg()
+            setPadding(dp(18), dp(10), dp(18), dp(10))
             visibility = View.GONE
         }
         panelLabel = TextView(this).apply {
@@ -1377,7 +601,9 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.TOP
-                topMargin = dp(56)
+                topMargin = dp(62)
+                leftMargin = dp(12)
+                rightMargin = dp(12)
             }
         )
 
@@ -1420,7 +646,16 @@ class MainActivity : AppCompatActivity() {
                     }
                     "EV" -> {
                         evIndex = evMin + p
-                        applyEv()
+                        if (manualIso != null) applyOptions() else applyEv()
+                        if (!evHint) {
+                            if (aeLock) {
+                                evHint = true
+                                say("AE-L is on. Tap AE to unlock, then EV works", true)
+                            } else if (manualIso != null) {
+                                evHint = true
+                                say("Manual mode: EV changes the shutter time", true)
+                            }
+                        }
                     }
                     "FOCUS" -> {
                         manualFocus = focusMin * p / 100f
@@ -1470,6 +705,8 @@ class MainActivity : AppCompatActivity() {
                 }
             })
 
+        root.post { runIntro() }
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) startCamera()
@@ -1486,12 +723,18 @@ class MainActivity : AppCompatActivity() {
         if (!hwMeter && meterIndex != 0 && meterNames.size > 1) startMeterLoop()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        sfx.release()
+    }
+
     // ---------- tap, focus and metering ----------
 
     private fun onTapPreview(x: Float, y: Float) {
         val vw = previewView.width.toFloat()
         val vh = previewView.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
+        sfx.tap()
         subjU = (x / vw).coerceIn(0f, 1f)
         subjV = (y / vh).coerceIn(0f, 1f)
         showFocusRing(x, y)
@@ -1590,6 +833,7 @@ class MainActivity : AppCompatActivity() {
             cam.cameraControl.setExposureCompensationIndex(idx)
         } catch (e: Exception) {
         }
+        applyOptions()
     }
 
     private val meterTick = object : Runnable {
@@ -1710,10 +954,19 @@ class MainActivity : AppCompatActivity() {
             topMargin = (y - s / 2f).toInt()
         }
         focusRing.animate().cancel()
-        focusRing.alpha = 1f
+        focusRing.scaleX = 1.6f
+        focusRing.scaleY = 1.6f
+        focusRing.alpha = 0f
         focusRing.visibility = View.VISIBLE
-        focusRing.animate().alpha(0f).setStartDelay(900).setDuration(500)
-            .withEndAction { focusRing.visibility = View.GONE }
+        focusRing.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setStartDelay(0)
+            .setDuration(220)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                focusRing.animate().alpha(0f).setStartDelay(800).setDuration(400)
+                    .withEndAction { focusRing.visibility = View.GONE }
+                    .start()
+            }
             .start()
     }
 
@@ -1889,7 +1142,7 @@ class MainActivity : AppCompatActivity() {
         if (lensOpts.size > 1) {
             lensBox.visibility = View.VISIBLE
             for ((i, o) in lensOpts.withIndex()) {
-                val b = roundButton(o.label, 11f) { switchLens(i) }
+                val b = roundButton(o.label, 11f, 44) { switchLens(i) }
                 lensBox.addView(
                     b,
                     LinearLayout.LayoutParams(dp(44), dp(44)).apply {
@@ -1909,6 +1162,7 @@ class MainActivity : AppCompatActivity() {
         manualFocus = null
         aeLock = false
         evIndex = 0
+        evHint = false
         lookIndex = 0
         awbIndex = 0
         colorIndex = 0
@@ -1928,7 +1182,7 @@ class MainActivity : AppCompatActivity() {
         meterV = 0.5f
         speedIndex = 0
         active = null
-        panel.visibility = View.GONE
+        closePanel()
         stopMeterLoop()
         syncPreviewMode()
         updateMeterMark()
@@ -2350,7 +1604,7 @@ class MainActivity : AppCompatActivity() {
             ratioIndex = (ratioIndex + 1) % ratioNames.size
             if (active == "RATIO") {
                 active = null
-                panel.visibility = View.GONE
+                closePanel()
             }
             updateFrame()
             bindCamera()
@@ -2362,6 +1616,12 @@ class MainActivity : AppCompatActivity() {
             grid.mode = gridMode
             grid.invalidate()
             refreshButtons()
+        }
+        addButton("SOUND") {
+            soundOn = !soundOn
+            sfx.enabled = soundOn
+            refreshButtons()
+            say(if (soundOn) "Sound ON" else "Sound OFF")
         }
         if (formatList.size > 1) addButton("FORMAT") {
             formatIndex = (formatIndex + 1) % formatList.size
@@ -2444,6 +1704,7 @@ class MainActivity : AppCompatActivity() {
     private fun addButton(name: String, onClick: () -> Unit) {
         val b = pillButton(name)
         b.setOnClickListener {
+            sfx.tap()
             onClick()
             b.post { ring.centerOn(b) }
         }
@@ -2469,6 +1730,7 @@ class MainActivity : AppCompatActivity() {
                 "EDGE" -> b.text = "EDGE $edgeP"
                 "RATIO" -> b.text = "RATIO " + ratioNames[ratioIndex]
                 "GRID" -> b.text = "GRID " + gridNames[gridMode]
+                "SOUND" -> b.text = if (soundOn) "SOUND ON" else "SOUND OFF"
                 "FORMAT" -> b.text = formatName(formatList[formatIndex])
                 "BKT" -> b.text = "BKT " + bracketModes[bracketIndex]
                 "BKT-1" -> b.text = "BKT-1 " + bracket1Modes[bracket1Index]
@@ -2486,6 +1748,7 @@ class MainActivity : AppCompatActivity() {
                 "HI-RES" -> hiRes
                 "COLOR" -> colorIndex != 0
                 "BOKEH" -> bokehIndex != 0
+                "SOUND" -> soundOn
                 "COMBINE" -> combineOn
                 else -> false
             }
@@ -2501,23 +1764,24 @@ class MainActivity : AppCompatActivity() {
                 on -> "#2E7D32"
                 else -> "#444444"
             }
-            b.background = bg(color, false)
+            b.background = glass(if (color == "#444444") null else Color.parseColor(color), false, 40)
         }
-        bwBtn.background = bg(if (bwOn) "#2E7D32" else "#444444", true)
+        bwBtn.background = glass(if (bwOn) Color.parseColor("#2E7D32") else null, true, 48)
         for ((i, b) in lensBtns.withIndex()) {
-            b.background = bg(if (i == lensIndex) "#EF6C00" else "#444444", true)
+            b.background = glass(if (i == lensIndex) Color.parseColor("#EF6C00") else null, true, 44)
         }
     }
 
     private fun select(name: String) {
         if (active == name) {
             active = null
-            panel.visibility = View.GONE
+            closePanel()
             refreshButtons()
             return
         }
         active = name
-        panel.visibility = View.VISIBLE
+        if (name == "EV") evHint = false
+        openPanel()
         when (name) {
             "ISO" -> {
                 seek.max = 100
@@ -2564,16 +1828,25 @@ class MainActivity : AppCompatActivity() {
             val ss = manualShutter
             val focus = manualFocus
             if (iso != null && ss != null) {
+                val evScale =
+                    if (evSupported) Math.pow(2.0, (evIndex * evStep).toDouble()) else 1.0
+                val eff = Math.round(ss * evScale).coerceIn(ssMin, ssMax)
                 b.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF
                 )
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, ss)
+                b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, eff)
             } else {
                 b.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON
                 )
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLock)
+                if (evSupported) {
+                    b.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        (evIndex + meterOffset).coerceIn(evMin, evMax)
+                    )
+                }
             }
             if (focus != null) {
                 b.setCaptureRequestOption(
@@ -2715,6 +1988,7 @@ class MainActivity : AppCompatActivity() {
         }
         val executor = ContextCompat.getMainExecutor(this)
 
+        sfx.shutter()
         when (format) {
             ImageCapture.OUTPUT_FORMAT_RAW -> capture.takePicture(
                 outputOptions("$base.dng", "image/x-adobe-dng", dir), executor, callback
@@ -2738,6 +2012,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val options = ImageCapture.OutputFileOptions.Builder(file).build()
+        sfx.shutter()
         capture.takePicture(options, ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(result: ImageCapture.OutputFileResults) {
@@ -2751,7 +2026,7 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
-        private fun takePhoto() {
+    private fun takePhoto() {
         if (bracketing || merging || capturing) return
         when (bracket2Modes[bracket2Index]) {
             "STK3" -> { runBracket(0, 3, true); return }
