@@ -2751,5 +2751,438 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
-    private fun takePhoto() {
-        if (bracketing || mergi
+        private fun takePhoto() {
+        if (bracketing || merging || capturing) return
+        when (bracket2Modes[bracket2Index]) {
+            "STK3" -> { runBracket(0, 3, true); return }
+            "STK5" -> { runBracket(0, 5, true); return }
+            "HDR3" -> { runBracket(3, 0, true); return }
+            "HDR5" -> { runBracket(5, 0, true); return }
+        }
+        when (bracket1Modes[bracket1Index]) {
+            "E3F3" -> { runBracket(3, 3, combineOn); return }
+            "E3F5" -> { runBracket(3, 5, combineOn); return }
+            "E5F3" -> { runBracket(5, 3, combineOn); return }
+            "E5F5" -> { runBracket(5, 5, combineOn); return }
+        }
+        when (bracketModes[bracketIndex]) {
+            "EXP 3" -> { runBracket(3, 0, combineOn); return }
+            "EXP 5" -> { runBracket(5, 0, combineOn); return }
+            "FOC 3" -> { runBracket(0, 3, combineOn); return }
+            "FOC 5" -> { runBracket(0, 5, combineOn); return }
+        }
+
+        val bokehMode = bokehNames[bokehIndex]
+        if (colorIndex != 0 || bokehMode != "OFF" || bwOn) {
+            if (formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
+                say("COLOR, BOKEH and B&W need JPEG. Tap FORMAT to switch to JPEG.", true)
+                return
+            }
+            if (bokehMode == "DEPTH") {
+                runDepth()
+                return
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val tf = File(cacheDir, "fx_$stamp.jpg")
+            capturing = true
+            showBusy()
+            shootToFile(tf) { ok ->
+                capturing = false
+                if (ok) {
+                    startProcess(
+                        listOf(tf),
+                        if (bokehMode == "RADIAL") 1 else 0,
+                        apertureStrength(),
+                        colorIndex,
+                        bwOn,
+                        stamp
+                    )
+                } else {
+                    hideBusy()
+                }
+            }
+            return
+        }
+
+        capturing = true
+        showBusy()
+        shoot(null, null) { ok ->
+            capturing = false
+            if (ok) finishOk() else hideBusy()
+        }
+    }
+
+    private fun runDepth() {
+        if (camera == null) return
+        if (!hasFocus) {
+            say("This phone has no manual focus", true)
+            return
+        }
+        val origFocus = manualFocus
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val stops = listOf(1f, 0.5f, 0f).map { it * focusMin }
+        val temps = ArrayList<File>()
+        val handler = Handler(Looper.getMainLooper())
+        var i = 0
+        bracketing = true
+        say("Hold the phone still")
+
+        fun restore() {
+            manualFocus = origFocus
+            applyOptions()
+            bracketing = false
+            refreshButtons()
+        }
+
+        fun next() {
+            if (i >= stops.size) {
+                restore()
+                startProcess(temps, 2, apertureStrength(), colorIndex, bwOn, stamp)
+                return
+            }
+            manualFocus = stops[i]
+            applyOptions()
+            showBusy("${i + 1}/3")
+            handler.postDelayed({
+                val tf = File(cacheDir, "fx_${stamp}_$i.jpg")
+                shootToFile(tf) { ok ->
+                    if (ok) {
+                        temps.add(tf)
+                        i++
+                        next()
+                    } else {
+                        restore()
+                        hideBusy()
+                        temps.forEach { it.delete() }
+                    }
+                }
+            }, 900L)
+        }
+
+        next()
+    }
+
+    private fun rawPoint(u: Float, v: Float, deg: Int): Pair<Float, Float> = when (deg) {
+        90 -> Pair(v, 1f - u)
+        180 -> Pair(1f - u, 1f - v)
+        270 -> Pair(1f - v, u)
+        else -> Pair(u, v)
+    }
+
+    private fun startProcess(
+        files: List<File>,
+        bokeh: Int,
+        strength: Float,
+        color: Int,
+        mono: Boolean,
+        stamp: String
+    ) {
+        merging = true
+        showBusy("0%")
+        val su = subjU
+        val sv = subjV
+        val ed = edgeP / 100f
+        Thread {
+            var ok = false
+            var msg = ""
+            try {
+                val deg = orientationDegrees(files[0].path)
+                val raw = rawPoint(su, sv, deg)
+                val bmp = Merger.process(
+                    files, bokeh, strength, color, mono, raw.first, raw.second, ed
+                ) { s ->
+                    runOnUiThread { statusCircle.setBusy(s) }
+                }
+                ok = saveFinal(bmp, deg, "CamMC_FX_$stamp", "Pictures/CamMC")
+                if (!ok) msg = "Could not save the processed photo"
+            } catch (t: Throwable) {
+                try {
+                    copyFileToGallery(files[0], "CamMC_$stamp", "Pictures/CamMC")
+                } catch (e: Throwable) {
+                }
+                msg = "Processing failed (${t.javaClass.simpleName}). Original photo saved"
+            }
+            files.forEach { it.delete() }
+            runOnUiThread {
+                merging = false
+                if (ok) finishOk() else finishFail(msg)
+            }
+        }.start()
+    }
+
+    private fun runBracket(expCount: Int, focCount: Int, merge: Boolean) {
+        if (camera == null) return
+        val origIso = manualIso
+        val origSs = manualShutter
+        val origFocus = manualFocus
+        val origEv = evIndex
+        val origLock = aeLock
+
+        if (merge && formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG) {
+            say("Merging needs JPEG. Tap FORMAT to switch to JPEG.", true)
+            return
+        }
+        if (expCount > 0 && origIso == null && !evSupported) {
+            say("Set ISO and SHUTTER first for exposure bracketing", true)
+            return
+        }
+        if (focCount > 0 && !hasFocus) {
+            say("This phone has no manual focus", true)
+            return
+        }
+
+        val evStops: List<Float?> = when (expCount) {
+            0 -> listOf<Float?>(null)
+            3 -> listOf<Float?>(-1f, 0f, 1f)
+            else -> listOf<Float?>(-2f, -1f, 0f, 1f, 2f)
+        }
+        val focStops: List<Float?> = when {
+            focCount == 0 -> listOf<Float?>(null)
+            origFocus != null -> {
+                val step = focusMin * 0.1f
+                val h = focCount / 2
+                (-h..h).map { (origFocus + it * step).coerceIn(0f, focusMin) }
+            }
+            focCount == 3 -> listOf(1f, 0.5f, 0f).map { it * focusMin }
+            else -> listOf(1f, 0.75f, 0.5f, 0.25f, 0f).map { it * focusMin }
+        }
+
+        val steps = ArrayList<Pair<Float?, Float?>>()
+        for (f in focStops) {
+            for (e in evStops) {
+                steps.add(Pair(e, f))
+            }
+        }
+        val total = steps.size
+        val combined = expCount > 0 && focCount > 0
+
+        val label = when {
+            merge && combined -> "MIX_E${expCount}F${focCount}"
+            merge && focCount > 0 -> "STK$focCount"
+            merge -> "HDR$expCount"
+            combined -> "E${expCount}F${focCount}"
+            expCount > 0 -> "EXP$expCount"
+            else -> "FOC$focCount"
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val folder = "Pictures/CamMC/${label}_$stamp"
+        val temps = ArrayList<File>()
+
+        bracketing = true
+        aeLock = false
+        say("Hold the phone still")
+        val handler = Handler(Looper.getMainLooper())
+        var i = 0
+        var lastFocus: Float? = origFocus
+
+        fun restore() {
+            manualIso = origIso
+            manualShutter = origSs
+            manualFocus = origFocus
+            evIndex = origEv
+            aeLock = origLock
+            applyOptions()
+            applyEv()
+            bracketing = false
+            refreshButtons()
+        }
+
+        fun next() {
+            if (i >= total) {
+                restore()
+                if (merge) {
+                    startMerge(temps, expCount, focCount, stamp, label)
+                } else {
+                    finishOk()
+                }
+                return
+            }
+            val e = steps[i].first
+            val f = steps[i].second
+            var usedEv = false
+            var focusChanged = false
+
+            if (e != null) {
+                if (origIso != null && origSs != null) {
+                    manualShutter = Math.round(origSs * Math.pow(2.0, e.toDouble()))
+                        .coerceIn(ssMin, ssMax)
+                } else {
+                    evIndex = (origEv + Math.round(e / evStep)).coerceIn(evMin, evMax)
+                    usedEv = true
+                }
+            }
+            if (f != null) {
+                if (f != lastFocus) focusChanged = true
+                manualFocus = f
+                lastFocus = f
+            }
+            applyOptions()
+            if (usedEv) applyEv()
+            val wait = if (focusChanged || usedEv) 800L else 300L
+
+            val fileName = if (combined) {
+                val fi = i / evStops.size + 1
+                val ei = i % evStops.size + 1
+                "${label}_F${fi}_E${ei}"
+            } else {
+                "${label}_${i + 1}of$total"
+            }
+
+            showBusy("${i + 1}/$total")
+            handler.postDelayed({
+                if (merge) {
+                    val tf = File(cacheDir, "merge_${stamp}_$i.jpg")
+                    shootToFile(tf) { ok ->
+                        if (ok) {
+                            temps.add(tf)
+                            i++
+                            next()
+                        } else {
+                            restore()
+                            hideBusy()
+                            temps.forEach { it.delete() }
+                        }
+                    }
+                } else {
+                    shoot(folder, fileName) { ok ->
+                        if (ok) {
+                            i++
+                            next()
+                        } else {
+                            restore()
+                            hideBusy()
+                        }
+                    }
+                }
+            }, wait)
+        }
+
+        next()
+    }
+
+    // ---------- saving and merging ----------
+
+    private fun orientationDegrees(path: String): Int = try {
+        when (ExifInterface(path).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+        )) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> 0
+        }
+    } catch (e: Exception) {
+        0
+    }
+
+    private fun galleryValues(name: String, folder: String): ContentValues =
+        ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.jpg")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, folder)
+            }
+        }
+
+    private fun writeOrientation(uri: Uri, deg: Int) {
+        try {
+            contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val ex = ExifInterface(pfd.fileDescriptor)
+                val v = when (deg) {
+                    90 -> ExifInterface.ORIENTATION_ROTATE_90
+                    180 -> ExifInterface.ORIENTATION_ROTATE_180
+                    270 -> ExifInterface.ORIENTATION_ROTATE_270
+                    else -> ExifInterface.ORIENTATION_NORMAL
+                }
+                ex.setAttribute(ExifInterface.TAG_ORIENTATION, v.toString())
+                ex.saveAttributes()
+            }
+        } catch (e: Throwable) {
+        }
+    }
+
+    private fun saveFinal(bmp: Bitmap, deg: Int, name: String, folder: String): Boolean {
+        var out = bmp
+        var rotated = deg == 0
+        if (deg != 0) {
+            try {
+                val m = Matrix()
+                m.postRotate(deg.toFloat())
+                out = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                rotated = true
+                bmp.recycle()
+            } catch (e: Throwable) {
+                out = bmp
+            }
+        }
+        val uri = contentResolver.insert(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, galleryValues(name, folder)
+        ) ?: return false
+        val ok = contentResolver.openOutputStream(uri)?.use {
+            out.compress(Bitmap.CompressFormat.JPEG, 100, it)
+        } ?: false
+        if (ok && !rotated) writeOrientation(uri, deg)
+        return ok
+    }
+
+    private fun copyFileToGallery(f: File, name: String, folder: String) {
+        val uri = contentResolver.insert(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, galleryValues(name, folder)
+        ) ?: return
+        contentResolver.openOutputStream(uri)?.use { out ->
+            f.inputStream().use { it.copyTo(out) }
+        }
+    }
+
+    private fun startMerge(
+        files: List<File>,
+        expCount: Int,
+        focCount: Int,
+        stamp: String,
+        label: String
+    ) {
+        merging = true
+        showBusy("0%")
+        val mono = bwOn
+        val color = colorIndex
+        Thread {
+            var ok = false
+            var msg = ""
+            try {
+                val groups: List<List<File>> = when {
+                    expCount > 0 && focCount > 0 -> files.chunked(expCount)
+                    expCount > 0 -> listOf(files)
+                    else -> files.map { listOf(it) }
+                }
+                val deg = orientationDegrees(files[0].path)
+                val bmp = Merger.merge(groups, color, mono) { s ->
+                    runOnUiThread { statusCircle.setBusy(s) }
+                }
+                ok = saveFinal(bmp, deg, "${label}_$stamp", "Pictures/CamMC")
+                if (!ok) msg = "Could not save the merged photo"
+            } catch (t: Throwable) {
+                val folder = "Pictures/CamMC/${label}_$stamp"
+                try {
+                    files.forEachIndexed { idx, f ->
+                        copyFileToGallery(f, "${label}_${idx + 1}of${files.size}", folder)
+                    }
+                } catch (e: Throwable) {
+                }
+                msg = "Merge failed (${t.javaClass.simpleName}). Original shots saved in $folder"
+            }
+            files.forEach { it.delete() }
+            runOnUiThread {
+                merging = false
+                if (ok) finishOk() else finishFail(msg)
+            }
+        }.start()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            takePhoto()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+}
