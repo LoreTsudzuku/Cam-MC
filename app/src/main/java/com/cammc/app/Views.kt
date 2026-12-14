@@ -2,13 +2,12 @@ package com.cammc.app
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -19,6 +18,13 @@ import android.widget.LinearLayout
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+
+class LensOpt(
+    val cameraId: String?,
+    val zoom: Float,
+    val eqMm: Float,
+    val label: String
+)
 
 class GridView(context: Context) : View(context) {
     var mode = 1
@@ -48,6 +54,36 @@ class GridView(context: Context) : View(context) {
             canvas.drawLine(w * x, 0f, w * x, h, paint)
             canvas.drawLine(0f, h * x, w, h * x, paint)
         }
+    }
+}
+
+class PeakView(context: Context) : View(context) {
+    private var mask: Bitmap? = null
+    private var rot = 0
+    private val m = Matrix()
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+
+    fun update(bmp: Bitmap?, rotation: Int) {
+        mask = bmp
+        rot = rotation
+        postInvalidateOnAnimation()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val b = mask ?: return
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val bw = b.width.toFloat()
+        val bh = b.height.toFloat()
+        val dw = if (rot % 180 == 0) bw else bh
+        val dh = if (rot % 180 == 0) bh else bw
+        m.reset()
+        m.postTranslate(-bw / 2f, -bh / 2f)
+        m.postRotate(rot.toFloat())
+        m.postScale(vw / dw, vh / dh)
+        m.postTranslate(vw / 2f, vh / 2f)
+        canvas.drawBitmap(b, m, paint)
     }
 }
 
@@ -301,77 +337,5 @@ class RingScroll(context: Context) : HorizontalScrollView(context) {
             }
         }
         if (abs(target - scrollX) > 2) smoothScrollTo(max(0, target), 0)
-    }
-}
-
-object Glass {
-    fun drawable(
-        density: Float,
-        tint: Int?,
-        round: Boolean,
-        heightDp: Int,
-        radiusDp: Int = 22
-    ): Drawable {
-        val border = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.argb(150, 255, 255, 255), Color.argb(40, 255, 255, 255))
-        )
-        val top: Int
-        val bot: Int
-        if (tint == null) {
-            top = Color.argb(72, 255, 255, 255)
-            bot = Color.argb(26, 255, 255, 255)
-        } else {
-            top = Color.argb(215, Color.red(tint), Color.green(tint), Color.blue(tint))
-            bot = Color.argb(150, Color.red(tint), Color.green(tint), Color.blue(tint))
-        }
-        val fill = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(top, bot)
-        )
-        val sheen = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.argb(70, 255, 255, 255), Color.argb(0, 255, 255, 255))
-        )
-        val r = radiusDp * density
-        if (round) {
-            border.shape = GradientDrawable.OVAL
-            fill.shape = GradientDrawable.OVAL
-            sheen.shape = GradientDrawable.OVAL
-        } else {
-            border.cornerRadius = r
-            fill.cornerRadius = max(0f, r - density)
-            sheen.cornerRadius = max(0f, r - 2f * density)
-        }
-        val ld = LayerDrawable(arrayOf<Drawable>(border, fill, sheen))
-        val i1 = max(1, (1.2f * density).toInt())
-        ld.setLayerInset(1, i1, i1, i1, i1)
-        val i2 = max(2, (2.5f * density).toInt())
-        val side = i2 + (3 * density).toInt()
-        val bottom = (heightDp * 0.52f * density).toInt()
-        ld.setLayerInset(2, side, i2, side, bottom)
-        return ld
-    }
-
-    fun pressable(v: View) {
-        v.setOnTouchListener { view, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    view.animate().cancel()
-                    view.animate().scaleX(0.92f).scaleY(0.92f)
-                        .setDuration(90)
-                        .setInterpolator(DecelerateInterpolator())
-                        .start()
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.animate().cancel()
-                    view.animate().scaleX(1f).scaleY(1f)
-                        .setDuration(280)
-                        .setInterpolator(OvershootInterpolator(2.5f))
-                        .start()
-                }
-            }
-            false
-        }
     }
 }
