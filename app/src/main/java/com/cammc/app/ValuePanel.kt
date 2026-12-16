@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -22,10 +23,12 @@ class ValuePanel(context: Context) : FrameLayout(context) {
 
     init {
         valueText.setTextColor(Color.WHITE)
-        valueText.textSize = 18f
-        valueText.gravity = Gravity.CENTER
+        valueText.textSize = 15f
+        valueText.gravity = Gravity.CENTER_VERTICAL or Gravity.START
         valueText.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        valueText.setShadowLayer(6f, 0f, 1f, Color.argb(120, 0, 0, 0))
+        valueText.setSingleLine(true)
+        valueText.ellipsize = TextUtils.TruncateAt.END
+        valueText.setShadowLayer(5f, 0f, 1f, Color.argb(120, 0, 0, 0))
 
         setBtn.text = "SET"
         setBtn.setTextColor(Color.WHITE)
@@ -43,18 +46,22 @@ class ValuePanel(context: Context) : FrameLayout(context) {
             } else false
         }
 
+        val rowH = (38 * dens).toInt()
         val row = LinearLayout(context)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
-        row.addView(field, LinearLayout.LayoutParams(0, (42 * dens).toInt(), 1f))
-        val btnLp = LinearLayout.LayoutParams((66 * dens).toInt(), (42 * dens).toInt())
-        btnLp.marginStart = (10 * dens).toInt()
+        row.addView(valueText, LinearLayout.LayoutParams(0, rowH, 1f))
+        val fieldLp = LinearLayout.LayoutParams((104 * dens).toInt(), rowH)
+        fieldLp.marginStart = (8 * dens).toInt()
+        row.addView(field, fieldLp)
+        val btnLp = LinearLayout.LayoutParams((56 * dens).toInt(), rowH)
+        btnLp.marginStart = (8 * dens).toInt()
         row.addView(setBtn, btnLp)
 
         val c = glass.content
-        c.setPadding((16 * dens).toInt(), (10 * dens).toInt(), (16 * dens).toInt(), (12 * dens).toInt())
+        c.setPadding((14 * dens).toInt(), (8 * dens).toInt(), (14 * dens).toInt(), (8 * dens).toInt())
         c.addView(
-            valueText,
+            row,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             )
@@ -65,11 +72,6 @@ class ValuePanel(context: Context) : FrameLayout(context) {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
-        val rowLp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        rowLp.topMargin = (4 * dens).toInt()
-        c.addView(row, rowLp)
 
         addView(glass, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
@@ -80,7 +82,8 @@ class ValuePanel(context: Context) : FrameLayout(context) {
     }
 
     fun setHintText(h: String) {
-        field.hint = h
+        val i = h.indexOf("e.g.")
+        field.hint = if (i >= 0) h.substring(i).trim() else "type value"
     }
 
     fun clearField() {
@@ -88,7 +91,6 @@ class ValuePanel(context: Context) : FrameLayout(context) {
     }
 
     fun setBackdrop(bmp: Bitmap?) {
-        glass.setBackdrop(bmp)
     }
 
     fun hideKeyboard() {
