@@ -9,13 +9,12 @@ import android.graphics.ColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.drawable.Drawable
-import android.os.Build
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -26,7 +25,6 @@ import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import kotlin.math.max
 import kotlin.math.min
@@ -46,7 +44,6 @@ class GlassDrawable(
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
     }
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(46, 255, 255, 255)
     }
@@ -54,6 +51,7 @@ class GlassDrawable(
     private val tmp = RectF()
     private val gloss = RectF()
     private val low = RectF()
+    private val shape = Path()
     private var pressed = false
     private var rad = 0f
     private val tr = if (tint != null) Color.red(tint) else 255
@@ -68,6 +66,9 @@ class GlassDrawable(
         if (w <= 0f || h <= 0f) return
         rad = if (round) min(w, h) / 2f else min(density * radiusDp, min(w, h) / 2f)
 
+        shape.reset()
+        shape.addRoundRect(box, rad, rad, Path.Direction.CW)
+
         val topA = if (clear) 58 else 96
         val botA = if (clear) 34 else 52
         bodyPaint.shader = LinearGradient(
@@ -78,35 +79,23 @@ class GlassDrawable(
         if (tint != null) {
             tintPaint.shader = LinearGradient(
                 0f, box.top, 0f, box.bottom,
-                Color.argb(185, tr, tg, tb), Color.argb(128, tr, tg, tb),
+                Color.argb(190, tr, tg, tb), Color.argb(130, tr, tg, tb),
                 Shader.TileMode.CLAMP
             )
         }
 
-        gloss.set(
-            box.left + density * 3.5f,
-            box.top + density * 1.4f,
-            box.right - density * 3.5f,
-            box.top + h * 0.46f
-        )
-        if (gloss.bottom <= gloss.top) gloss.bottom = gloss.top + 1f
+        gloss.set(box.left, box.top, box.right, box.top + h * 0.46f)
         glossPaint.shader = LinearGradient(
             0f, gloss.top, 0f, gloss.bottom,
-            Color.argb(95, 255, 255, 255), Color.argb(0, 255, 255, 255),
+            Color.argb(92, 255, 255, 255), Color.argb(0, 255, 255, 255),
             Shader.TileMode.CLAMP
         )
 
-        low.set(
-            box.left + density * 5f,
-            box.top + h * 0.66f,
-            box.right - density * 5f,
-            box.bottom - density * 1.4f
-        )
-        if (low.bottom <= low.top) low.bottom = low.top + 1f
+        low.set(box.left, box.top + h * 0.62f, box.right, box.bottom)
         lowPaint.shader = LinearGradient(
             0f, low.top, 0f, low.bottom,
             Color.argb(0, 255, 255, 255),
-            Color.argb(if (tint != null) 70 else 40, 255, 255, 255),
+            Color.argb(if (tint != null) 66 else 38, 255, 255, 255),
             Shader.TileMode.CLAMP
         )
 
@@ -126,36 +115,21 @@ class GlassDrawable(
 
     override fun draw(canvas: Canvas) {
         if (box.width() <= 0f || box.height() <= 0f) return
-        if (tint != null) {
-            for (i in 4 downTo 1) {
-                val e = density * 1.4f * i
-                tmp.set(
-                    box.left - e,
-                    box.top - e + density * 2f,
-                    box.right + e,
-                    box.bottom + e + density * 2f
-                )
-                glowPaint.color = Color.argb(5 * (5 - i), tr, tg, tb)
-                canvas.drawRoundRect(tmp, rad + e, rad + e, glowPaint)
-            }
-        }
+
+        canvas.save()
+        canvas.clipPath(shape)
         canvas.drawRoundRect(box, rad, rad, bodyPaint)
         if (tint != null) canvas.drawRoundRect(box, rad, rad, tintPaint)
-
-        tmp.set(low)
-        val lr = min(rad, tmp.height() / 2f)
-        canvas.drawRoundRect(tmp, lr, lr, lowPaint)
-
-        val gr = min(rad, gloss.height() / 2f)
-        canvas.drawRoundRect(gloss, gr, gr, glossPaint)
+        canvas.drawRect(low, lowPaint)
+        canvas.drawRect(gloss, glossPaint)
+        if (pressed) canvas.drawRoundRect(box, rad, rad, pressPaint)
+        canvas.restore()
 
         val half = rimPaint.strokeWidth / 2f
         tmp.set(box)
         tmp.inset(half, half)
         val rr = max(0f, rad - half)
         canvas.drawRoundRect(tmp, rr, rr, rimPaint)
-
-        if (pressed) canvas.drawRoundRect(box, rad, rad, pressPaint)
     }
 
     override fun isStateful(): Boolean = true
@@ -168,6 +142,35 @@ class GlassDrawable(
             return true
         }
         return false
+    }
+
+    override fun setAlpha(alpha: Int) {}
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+class PanelDrawable(private val density: Float, private val radiusDp: Int) : Drawable() {
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(214, 14, 15, 18)
+    }
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(80, 255, 255, 255)
+        strokeWidth = density * 1.1f
+    }
+    private val box = RectF()
+
+    override fun draw(canvas: Canvas) {
+        box.set(bounds)
+        if (box.width() <= 0f || box.height() <= 0f) return
+        val r = density * radiusDp
+        canvas.drawRoundRect(box, r, r, fill)
+        val half = rim.strokeWidth / 2f
+        box.inset(half, half)
+        val rr = max(0f, r - half)
+        canvas.drawRoundRect(box, rr, rr, rim)
     }
 
     override fun setAlpha(alpha: Int) {}
@@ -262,8 +265,8 @@ class GlassSlider(context: Context) : View(context) {
     private var grow = 0f
     private var anim: ValueAnimator? = null
     private var lastBucket = -1
-    private val thumbR = 15f * dens
-    private val trackH = 9f * dens
+    private val thumbR = 14f * dens
+    private val trackH = 8f * dens
     private val rect = RectF()
     private val tmp = RectF()
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -288,7 +291,7 @@ class GlassSlider(context: Context) : View(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         setMeasuredDimension(
             View.resolveSize((220f * dens).toInt(), widthMeasureSpec),
-            (46f * dens).toInt()
+            (38f * dens).toInt()
         )
     }
 
@@ -375,9 +378,9 @@ class GlassSlider(context: Context) : View(context) {
 
         if (tx > rect.left + 1f) {
             canvas.drawRoundRect(
-                rect.left - 2f * dens, rect.top - 3f * dens,
-                tx, rect.bottom + 3f * dens,
-                half + 3f * dens, half + 3f * dens, glowPaint
+                rect.left - 2f * dens, rect.top - 2f * dens,
+                tx, rect.bottom + 2f * dens,
+                half + 2f * dens, half + 2f * dens, glowPaint
             )
             tmp.set(rect.left + dens, rect.top + dens, tx, rect.bottom - dens)
             fillPaint.shader = LinearGradient(
@@ -393,7 +396,7 @@ class GlassSlider(context: Context) : View(context) {
         tmp.set(tx - sw, cy - sh, tx + sw, cy + sh)
         canvas.drawRoundRect(
             tmp.left - dens, tmp.top + 2f * dens,
-            tmp.right + dens, tmp.bottom + 4f * dens,
+            tmp.right + dens, tmp.bottom + 3f * dens,
             sh + dens, sh + dens, shadowPaint
         )
         thumbPaint.shader = LinearGradient(
@@ -424,22 +427,13 @@ class GlassSlider(context: Context) : View(context) {
 
 class GlassPanel(context: Context, private val cornerDp: Int = 20) : FrameLayout(context) {
     private val dens = context.resources.displayMetrics.density
-    private val backdrop = ImageView(context)
     private val layer = View(context)
     val content = LinearLayout(context)
+    private val isBar = cornerDp == 0 || cornerDp == 26
 
     init {
-        backdrop.scaleType = ImageView.ScaleType.FIT_XY
-        backdrop.visibility = View.INVISIBLE
-        backdrop.alpha = 0.9f
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            backdrop.setRenderEffect(
-                RenderEffect.createBlurEffect(14f, 14f, Shader.TileMode.CLAMP)
-            )
-        }
-        layer.background = GlassDrawable(dens, null, false, cornerDp, true)
+        layer.background = PanelDrawable(dens, cornerDp)
         content.orientation = LinearLayout.VERTICAL
-        addView(backdrop, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(layer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         outlineProvider = object : ViewOutlineProvider() {
@@ -448,11 +442,23 @@ class GlassPanel(context: Context, private val cornerDp: Int = 20) : FrameLayout
             }
         }
         clipToOutline = true
+        if (isBar) visibility = View.GONE
     }
 
     fun setBackdrop(bmp: Bitmap?) {
-        backdrop.setImageBitmap(bmp)
-        backdrop.visibility = if (bmp == null) View.INVISIBLE else View.VISIBLE
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
+        }
+        content.measure(
+            widthMeasureSpec,
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        )
+        val h = content.measuredHeight
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
     }
 }
 
@@ -466,6 +472,6 @@ class GlassField(context: Context) : EditText(context) {
         setSingleLine(true)
         imeOptions = EditorInfo.IME_ACTION_DONE
         background = GlassDrawable(d, null, false, 14, false)
-        setPadding((10 * d).toInt(), (6 * d).toInt(), (10 * d).toInt(), (6 * d).toInt())
+        setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
     }
 }
