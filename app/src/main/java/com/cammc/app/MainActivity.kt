@@ -2,11 +2,9 @@ package com.cammc.app
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -28,7 +26,6 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import kotlin.math.max
-import kotlin.math.min
 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : CamCore() {
@@ -40,16 +37,6 @@ class MainActivity : CamCore() {
     private val cOn = Color.parseColor("#34C759")
     private val cRed = Color.parseColor("#FF453A")
     private val cWarm = Color.parseColor("#FF9F0A")
-
-    private val backdropTick: Runnable = object : Runnable {
-        override fun run() {
-            try {
-                updateBackdrops()
-            } catch (e: Throwable) {
-            }
-            uiHandler.postDelayed(this, 220L)
-        }
-    }
 
     // ---------- look helpers ----------
     private fun glass(tint: Int?, round: Boolean, rDp: Int = 22, clear: Boolean = false): Drawable =
@@ -224,28 +211,16 @@ class MainActivity : CamCore() {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             topMargin = dp(56)
         }
-        rootView.post { layoutBars() }
+        rootView.post { layoutOverlays() }
     }
 
-    private fun layoutBars() {
+    private fun layoutOverlays() {
         if (!uiReady) return
         val rootH = rootView.height
         if (rootH == 0) return
         val fh = frame.layoutParams?.height ?: 0
         val fw = frame.layoutParams?.width ?: 0
         val frameBottom = dp(56) + fh
-        var top = frameBottom + dp(6)
-        val maxTop = rootH - dp(176)
-        if (top > maxTop) top = maxTop
-        val h = max(dp(160), rootH - top - dp(8))
-        bottomGlass.layoutParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, h
-        ).apply {
-            gravity = Gravity.TOP
-            topMargin = top
-            leftMargin = dp(8)
-            rightMargin = dp(8)
-        }
         val screenW = rootView.width
         histView.layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
@@ -262,67 +237,20 @@ class MainActivity : CamCore() {
         }
     }
 
-    // ---------- frosted backdrops ----------
-    private fun flipV(b: Bitmap): Bitmap {
-        val m = Matrix()
-        m.postScale(1f, -1f)
-        val out = Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
-        if (out !== b) b.recycle()
-        return out
-    }
-
-    private fun updateBackdrops() {
-        if (!uiReady || capturing || merging || bracketing) return
-        val pv = previewView
-        if (pv.width <= 0 || pv.height <= 0) return
-        if (topGlass.width <= 0 || bottomGlass.width <= 0) return
-        val bmp = pv.bitmap ?: return
-        try {
-            val tf = (topGlass.height.toFloat() / pv.height).coerceIn(0.05f, 0.5f)
-            val t = Frost.slice(
-                bmp, 0f, tf, max(2, topGlass.width / 8), max(2, topGlass.height / 8)
-            )
-            topGlass.setBackdrop(if (t != null) flipV(t) else null)
-
-            val bf = (bottomGlass.height.toFloat() / pv.height).coerceIn(0.05f, 0.9f)
-            val b = Frost.slice(
-                bmp, 1f - bf, 1f, max(2, bottomGlass.width / 8), max(2, bottomGlass.height / 8)
-            )
-            bottomGlass.setBackdrop(if (b != null) flipV(b) else null)
-
-            if (panelBox.visibility == View.VISIBLE && panelBox.height > 0) {
-                val fromY = (panelBox.top - frame.top).toFloat().coerceAtLeast(0f)
-                val toY = (panelBox.top + panelBox.height - frame.top).toFloat()
-                val a = (fromY / pv.height).coerceIn(0f, 0.95f)
-                val c = (toY / pv.height).coerceIn(a + 0.02f, 1f)
-                panelBox.setBackdrop(
-                    Frost.slice(
-                        bmp, a, c, max(2, panelBox.width / 8), max(2, panelBox.height / 8)
-                    )
-                )
-            }
-        } finally {
-            bmp.recycle()
-        }
-    }
-
     // ---------- intro animation ----------
     private fun introViews(): List<View> =
-        listOf(ring, topGlass, bottomGlass, bottomRow, statusCircle, shutterBtn, resetBtn)
+        listOf(ring, bottomRow, statusCircle, shutterBtn, resetBtn)
 
     private fun runIntro() {
         val d = dp(64).toFloat()
         frame.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(700)
             .setInterpolator(DecelerateInterpolator(2.2f)).start()
-        val tops = listOf<View>(topGlass, ring)
-        for ((i, v) in tops.withIndex()) {
-            v.translationY = -d
-            v.postDelayed({
-                v.animate().translationY(0f).alpha(1f).setDuration(560)
-                    .setInterpolator(DecelerateInterpolator(2f)).start()
-            }, 120L + i * 50L)
-        }
-        val bottoms = listOf<View>(bottomGlass, bottomRow, statusCircle, shutterBtn, resetBtn)
+        ring.translationY = -d
+        ring.postDelayed({
+            ring.animate().translationY(0f).alpha(1f).setDuration(560)
+                .setInterpolator(DecelerateInterpolator(2f)).start()
+        }, 120L)
+        val bottoms = listOf<View>(bottomRow, statusCircle, shutterBtn, resetBtn)
         for ((i, v) in bottoms.withIndex()) {
             v.translationY = d
             v.postDelayed({
@@ -360,6 +288,7 @@ class MainActivity : CamCore() {
         "RATIO" -> String.format("CUSTOM  1 : %.2f", 1f / (0.4f + p / 100f * 1.2f))
         "APERT" -> String.format("APERTURE f/%.1f", fNumber(p))
         "EDGE" -> "EDGE $p"
+        "PKLVL" -> "PEAK LEVEL $p"
         else -> {
             val d = focusMin * p / 100f
             if (d < 0.01f) "FOCUS ∞" else String.format("FOCUS %.2f m", 1f / d)
@@ -407,7 +336,12 @@ class MainActivity : CamCore() {
             "EDGE" -> {
                 s.maxValue = 100
                 s.progress = edgeP
-                hint = "type 0-100"
+                hint = "type 0-100, e.g. 60"
+            }
+            "PKLVL" -> {
+                s.maxValue = 100
+                s.progress = peakLevel
+                hint = "type 0-100, e.g. 20"
             }
         }
         panelBox.valueText.text = labelFor(name, s.progress)
@@ -464,6 +398,10 @@ class MainActivity : CamCore() {
             "RATIO" -> customRatio = 0.4f + p / 100f * 1.2f
             "APERT" -> apertureP = p
             "EDGE" -> edgeP = p
+            "PKLVL" -> {
+                peakLevel = p
+                frameAnalyzer.level = p
+            }
         }
         refreshButtons()
     }
@@ -527,6 +465,27 @@ class MainActivity : CamCore() {
                 )
             }
         }
+        if (hasAf) addButton("AF") {
+            if (manualFocus != null) {
+                say("Manual FOCUS is on. Tap RESET first.")
+            } else {
+                afLock = !afLock
+                applyOptions()
+                if (!afLock) {
+                    try {
+                        camera?.cameraControl?.cancelFocusAndMetering()
+                    } catch (e: Exception) {
+                    }
+                    applyHwMeter()
+                }
+                refreshButtons()
+                say(
+                    if (afLock) "AF-L: focus locked. Tap the preview to lock on a new spot"
+                    else "AF-C: focus keeps tracking your subject",
+                    true
+                )
+            }
+        }
         if (meterNames.size > 1) addButton("METER") {
             meterIndex = (meterIndex + 1) % meterNames.size
             updateMeter()
@@ -551,13 +510,14 @@ class MainActivity : CamCore() {
             refreshButtons()
             say(
                 when (peakIndex) {
-                    1 -> "PEAK GREEN: neon green on the sharpest edges"
-                    2 -> "PEAK EDGES: white outline on all edges"
+                    1 -> "PEAK GREEN: neon green on the sharpest edges. Tune it with PEAK LVL"
+                    2 -> "PEAK EDGES: white outline on all strong edges"
                     else -> "Peaking off"
                 },
                 true
             )
         }
+        addButton("PKLVL") { select("PKLVL") }
         addButton("HIST") {
             histIndex = (histIndex + 1) % 7
             syncAnalysis()
@@ -572,6 +532,20 @@ class MainActivity : CamCore() {
             say(
                 if (timerIndex == 0) "Timer off"
                 else "Timer ${timerSecs[timerIndex]}s: press CLICK, tap it again to cancel",
+                true
+            )
+        }
+        addButton("LIGHT") {
+            lightIndex = (lightIndex + 1) % 3
+            buildPreview()
+            bindCamera()
+            refreshButtons()
+            say(
+                when (lightIndex) {
+                    1 -> "LIGHT SMOOTH: steadier preview, darker in dim light"
+                    2 -> "LIGHT NIGHT: brighter preview in dim light, may smear when you move"
+                    else -> "LIGHT AUTO: the phone decides (default)"
+                },
                 true
             )
         }
@@ -749,6 +723,9 @@ class MainActivity : CamCore() {
 
     private fun tintFor(name: String): Int? {
         if (name == active) return cActive
+        if (name == "AE") return if (aeLock) cRed else null
+        if (name == "AF") return if (afLock) cRed else null
+        if (name == "TORCH") return if (torchOn) cWarm else null
         val on = when (name) {
             "ISO", "SHUTTER" -> manualIso != null
             "EV" -> evIndex != 0
@@ -757,6 +734,7 @@ class MainActivity : CamCore() {
             "PEAK" -> peakIndex != 0
             "HIST" -> histIndex != 0
             "TIMER" -> timerIndex != 0
+            "LIGHT" -> lightIndex != 0
             "LOOK" -> lookIndex != 0
             "WB" -> awbIndex != 0
             "CAP" -> speedIndex != 0
@@ -771,8 +749,6 @@ class MainActivity : CamCore() {
             "FORMAT" -> formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG
             else -> false
         }
-        if (name == "AE") return if (aeLock) cRed else null
-        if (name == "TORCH") return if (torchOn) cWarm else null
         return if (on) cOn else null
     }
 
@@ -781,13 +757,16 @@ class MainActivity : CamCore() {
         for ((name, b) in buttons) {
             when (name) {
                 "AE" -> b.text = if (aeLock) "AE-L" else "AE-C"
+                "AF" -> b.text = if (afLock) "AF-L" else "AF-C"
                 "METER" -> b.text = "METER " + meterNames[meterIndex]
                 "PEAK" -> b.text = "PEAK " + arrayOf("OFF", "GREEN", "EDGES")[peakIndex]
+                "PKLVL" -> b.text = "PEAK LVL $peakLevel"
                 "HIST" -> b.text =
                     "HIST " + arrayOf("OFF", "LUMA", "RGB", "RED", "GREEN", "BLUE", "WAVE")[histIndex]
                 "TORCH" -> b.text = if (torchOn) "TORCH ON" else "TORCH OFF"
                 "TIMER" -> b.text =
                     if (timerIndex == 0) "TIMER OFF" else "TIMER ${timerSecs[timerIndex]}s"
+                "LIGHT" -> b.text = "LIGHT " + arrayOf("AUTO", "SMOOTH", "NIGHT")[lightIndex]
                 "LOOK" -> b.text = "LOOK " + lookNames[lookIndex]
                 "WB" -> b.text = "WB " + awbName(awbList[awbIndex])
                 "CAP" -> b.text = "CAP " + speedNames[speedIndex]
@@ -945,24 +924,6 @@ class MainActivity : CamCore() {
         frame.addView(meterMark, FrameLayout.LayoutParams(10, 10))
         frame.addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
         root.addView(frame, FrameLayout.LayoutParams(10, 10))
-
-        topGlass = GlassPanel(this, 0)
-        root.addView(
-            topGlass,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(56)).apply {
-                gravity = Gravity.TOP
-            }
-        )
-        bottomGlass = GlassPanel(this, 26)
-        root.addView(
-            bottomGlass,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(200)).apply {
-                gravity = Gravity.BOTTOM
-                leftMargin = dp(8)
-                rightMargin = dp(8)
-                bottomMargin = dp(8)
-            }
-        )
 
         histView = HistogramView(this)
         histView.visibility = View.GONE
@@ -1153,7 +1114,6 @@ class MainActivity : CamCore() {
     override fun onPause() {
         super.onPause()
         stopMeterLoop()
-        uiHandler.removeCallbacks(backdropTick)
         cancelTimer()
         if (torchOn) {
             torchOn = false
@@ -1167,8 +1127,6 @@ class MainActivity : CamCore() {
     override fun onResume() {
         super.onResume()
         if (!hwMeter && meterIndex != 0 && meterNames.size > 1) startMeterLoop()
-        uiHandler.removeCallbacks(backdropTick)
-        uiHandler.postDelayed(backdropTick, 400L)
     }
 
     override fun onDestroy() {
