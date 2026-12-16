@@ -1,7 +1,6 @@
 package com.cammc.app
 
 import android.content.ContentValues
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
@@ -69,8 +68,6 @@ abstract class CamCore : AppCompatActivity() {
     internal lateinit var countdown: CountdownView
     internal lateinit var ring: RingScroll
     internal lateinit var bar: LinearLayout
-    internal lateinit var topGlass: GlassPanel
-    internal lateinit var bottomGlass: GlassPanel
     internal lateinit var panelBox: ValuePanel
     internal lateinit var shutterBtn: ShutterView
     internal lateinit var statusCircle: StatusCircle
@@ -112,6 +109,7 @@ abstract class CamCore : AppCompatActivity() {
     internal var ssMin = 1000000L
     internal var ssMax = 1000000L
     internal var hasFocus = false
+    internal var hasAf = false
     internal var focusMin = 0f
     internal var evSupported = false
     internal var evMin = 0
@@ -132,6 +130,7 @@ abstract class CamCore : AppCompatActivity() {
     internal var manualShutter: Long? = null
     internal var manualFocus: Float? = null
     internal var aeLock = false
+    internal var afLock = false
     internal var evIndex = 0
     internal var evHint = false
     internal val ratioNames = listOf("4:3", "3:2", "16:9", "1:1", "CUSTOM")
@@ -174,7 +173,9 @@ abstract class CamCore : AppCompatActivity() {
     internal var lookIndex = 0
     internal var awbIndex = 0
     internal var speedIndex = 0
+    internal var lightIndex = 0
     internal var peakIndex = 0
+    internal var peakLevel = 20
     internal var histIndex = 0
     internal var torchOn = false
     internal val timerSecs = intArrayOf(0, 3, 5, 10)
@@ -269,6 +270,11 @@ abstract class CamCore : AppCompatActivity() {
                 val v = parseNum(text) ?: return false
                 edgeP = v.toInt().coerceIn(0, 100)
             }
+            "PKLVL" -> {
+                val v = parseNum(text) ?: return false
+                peakLevel = v.toInt().coerceIn(0, 100)
+                frameAnalyzer.level = peakLevel
+            }
             "RATIO" -> {
                 val r = parseRatio(text) ?: return false
                 customRatio = r.coerceIn(0.3f, 1.6f)
@@ -333,27 +339,40 @@ abstract class CamCore : AppCompatActivity() {
     }
 
     // ---------- camera build and bind ----------
-    internal fun pickFpsRange(provider: ProcessCameraProvider): Range<Int>? = try {
-        val info = Camera2CameraInfo.from(provider.getCameraInfo(currentSelector))
-        val ranges = info.getCameraCharacteristic(
-            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
-        )
-        var best: Range<Int>? = null
-        if (ranges != null) {
-            for (r in ranges) {
-                if (r.upper < 30) continue
-                val cur = best
-                if (cur == null ||
-                    abs(r.lower - 24) < abs(cur.lower - 24) ||
-                    (abs(r.lower - 24) == abs(cur.lower - 24) && r.upper > cur.upper)
-                ) {
-                    best = r
+    internal fun pickFpsRange(provider: ProcessCameraProvider): Range<Int>? {
+        if (lightIndex == 0) return null
+        return try {
+            val info = Camera2CameraInfo.from(provider.getCameraInfo(currentSelector))
+            val ranges = info.getCameraCharacteristic(
+                CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+            )
+            var best: Range<Int>? = null
+            if (ranges != null) {
+                for (r in ranges) {
+                    val cur = best
+                    if (lightIndex == 1) {
+                        if (r.upper < 30) continue
+                        if (cur == null ||
+                            abs(r.lower - 24) < abs(cur.lower - 24) ||
+                            (abs(r.lower - 24) == abs(cur.lower - 24) && r.upper > cur.upper)
+                        ) {
+                            best = r
+                        }
+                    } else {
+                        if (r.upper < 24) continue
+                        if (cur == null ||
+                            r.lower < cur.lower ||
+                            (r.lower == cur.lower && r.upper > cur.upper)
+                        ) {
+                            best = r
+                        }
+                    }
                 }
             }
+            best
+        } catch (e: Exception) {
+            null
         }
-        best
-    } catch (e: Exception) {
-        null
     }
 
     internal fun buildPreview() {
@@ -435,6 +454,7 @@ abstract class CamCore : AppCompatActivity() {
     internal fun applyOverlayState() {
         frameAnalyzer.histMode = histIndex
         frameAnalyzer.peakMode = peakIndex
+        frameAnalyzer.level = peakLevel
         histView.mode = histIndex
         histView.visibility = if (histIndex != 0) View.VISIBLE else View.GONE
         peakView.visibility = if (peakIndex != 0) View.VISIBLE else View.GONE
@@ -525,6 +545,7 @@ abstract class CamCore : AppCompatActivity() {
         val cam = camera ?: return
         hasManual = false
         hasFocus = false
+        hasAf = false
         focusMin = 0f
         evSupported = false
         hasAeLock = false
@@ -564,6 +585,11 @@ abstract class CamCore : AppCompatActivity() {
             hasAeLock = info.getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE
             ) == true
+            val afAvail = info.getCameraCharacteristic(
+                CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+            ) ?: IntArray(0)
+            hasAf = afAvail.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE) &&
+                afAvail.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
             edgeModes = info.getCameraCharacteristic(
                 CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES
             ) ?: IntArray(0)
@@ -722,7 +748,8 @@ abstract class CamCore : AppCompatActivity() {
             } else {
                 b.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE,
-                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    if (afLock) CameraMetadata.CONTROL_AF_MODE_AUTO
+                    else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
             }
             val awb = awbList.getOrElse(awbIndex) { CameraMetadata.CONTROL_AWB_MODE_AUTO }
@@ -776,7 +803,7 @@ abstract class CamCore : AppCompatActivity() {
         applyOptions()
     }
 
-    // ---------- metering ----------
+    // ---------- metering and focus ----------
     internal fun mPoint(u: Float, v: Float, size: Float): MeteringPoint {
         val vw = previewView.width.toFloat()
         val vh = previewView.height.toFloat()
@@ -811,7 +838,10 @@ abstract class CamCore : AppCompatActivity() {
                     else null
                 }
             }
-            if (builder != null) cam.cameraControl.startFocusAndMetering(builder.build())
+            if (builder != null) {
+                if (afLock) builder.disableAutoCancel()
+                cam.cameraControl.startFocusAndMetering(builder.build())
+            }
             if (wantAf && effMode != "MATRIX") {
                 val r = Runnable { applyHwMeter() }
                 meterRestore = r
@@ -837,7 +867,7 @@ abstract class CamCore : AppCompatActivity() {
                         mPoint(meterU, meterV, 0.05f), FocusMeteringAction.FLAG_AE
                     ).disableAutoCancel().build()
                 )
-                else -> cam.cameraControl.cancelFocusAndMetering()
+                else -> if (!afLock) cam.cameraControl.cancelFocusAndMetering()
             }
         } catch (e: Exception) {
         }
@@ -1001,6 +1031,7 @@ abstract class CamCore : AppCompatActivity() {
         manualShutter = null
         manualFocus = null
         aeLock = false
+        afLock = false
         evIndex = 0
         evHint = false
         lookIndex = 0
@@ -1022,6 +1053,7 @@ abstract class CamCore : AppCompatActivity() {
         meterV = 0.5f
         speedIndex = 0
         peakIndex = 0
+        peakLevel = 20
         histIndex = 0
         analysis = null
         timerIndex = 0
@@ -1048,6 +1080,10 @@ abstract class CamCore : AppCompatActivity() {
         speedIndex = speedWas
         syncAnalysis()
         applyOptions()
+        try {
+            camera?.cameraControl?.cancelFocusAndMetering()
+        } catch (e: Exception) {
+        }
         updateMeter()
         if (resetZoom) {
             try {
