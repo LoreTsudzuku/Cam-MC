@@ -3,8 +3,15 @@ package com.cammc.app
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
+import android.graphics.Matrix
 import android.graphics.Rect
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -269,6 +276,107 @@ object Merger {
         }
     }
 
+    // ---------- AI subject cutout ----------
+
+    private var segClient: SubjectSegmenter? = null
+
+    @Synchronized
+    private fun segmenter(): SubjectSegmenter {
+        val c = segClient
+        if (c != null) return c
+        val n = SubjectSegmentation.getClient(
+            SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build()
+        )
+        segClient = n
+        return n
+    }
+
+    fun warmUp() {
+        try {
+            val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(0xFF808080.toInt())
+            try {
+                Tasks.await(
+                    segmenter().process(InputImage.fromBitmap(bmp, 0)),
+                    90, TimeUnit.SECONDS
+                )
+            } catch (e: Throwable) {
+            }
+        } catch (e: Throwable) {
+        }
+    }
+
+    private fun aiConfidence(small: Pic, deg: Int): FloatArray? {
+        try {
+            val rawBmp = Bitmap.createBitmap(small.px, small.w, small.h, Bitmap.Config.ARGB_8888)
+            var up = rawBmp
+            if (deg != 0) {
+                val m = Matrix()
+                m.postRotate(deg.toFloat())
+                up = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+            }
+            val wu = up.width
+            val hu = up.height
+            val result = Tasks.await(
+                segmenter().process(InputImage.fromBitmap(up, 0)),
+                30, TimeUnit.SECONDS
+            )
+            val fb = result.foregroundConfidenceMask ?: return null
+            val n = wu * hu
+            if (fb.capacity() < n) return null
+            fb.rewind()
+            val mu = FloatArray(n)
+            fb.get(mu, 0, n)
+            if (deg == 0) return mu
+            val w = small.w
+            val h = small.h
+            val out = FloatArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val xu = when (deg) {
+                        90 -> h - 1 - y
+                        180 -> w - 1 - x
+                        else -> y
+                    }
+                    val yu = when (deg) {
+                        90 -> x
+                        180 -> h - 1 - y
+                        else -> w - 1 - x
+                    }
+                    out[y * w + x] = mu[yu * wu + xu]
+                }
+            }
+            return out
+        } catch (t: Throwable) {
+            return null
+        }
+    }
+
+    private fun refineAi(small: Pic, conf: FloatArray, edge: Float): FloatArray? {
+        val w = small.w
+        val h = small.h
+        val n = w * h
+        val m = FloatArray(n)
+        var sum = 0.0
+        for (i in 0 until n) {
+            val f = ((conf[i] - 0.30f) / 0.40f).coerceIn(0f, 1f)
+            m[i] = 1f - f
+            sum += m[i]
+        }
+        val avg = sum / n
+        if (avg < 0.03 || avg > 0.985) return null
+        val guide = FloatArray(n)
+        for (i in 0 until n) guide[i] = gray(small.px[i]) / 255f
+        val r = (3 + 5 * (1f - edge)).toInt()
+        val eps = 0.0002f + 0.006f * (1f - edge) * (1f - edge)
+        val q = guidedFilter(guide, m, w, h, r, eps)
+        for (i in 0 until n) {
+            val x = ((q[i] - 0.15f) / 0.7f).coerceIn(0f, 1f)
+            q[i] = x * x * (3f - 2f * x)
+        }
+        return q
+    }
+
     // ---------- bokeh ----------
 
     private fun radialMask(w: Int, h: Int): FloatArray {
@@ -351,7 +459,6 @@ object Merger {
             conf[i] = tot / (tot + 300f)
         }
 
-        // spread depth from textured areas into flat areas
         val dc = FloatArray(n)
         for (i in 0 until n) dc[i] = d[i] * conf[i]
         boxBlur(dc, t, w, h, 8)
@@ -361,7 +468,6 @@ object Merger {
             d[i] = if (cs[i] > 0.03f) dc[i] / cs[i] else d[i]
         }
 
-        // depth of the subject around the chosen point
         val cx = (sx * w).toInt().coerceIn(0, w - 1)
         val cy = (sy * h).toInt().coerceIn(0, h - 1)
         val rx = maxOf(4, w * 5 / 100)
@@ -379,7 +485,6 @@ object Merger {
         val ds = if (cnt > 0f) sum / cnt else 1f
         val subj = Math.round(ds).coerceIn(0, files.size - 1)
 
-        // hard cutoff: subject area gets no blur at all
         val m = FloatArray(n)
         val lo = 0.22f
         val hi = 0.85f
@@ -388,7 +493,6 @@ object Merger {
             m[i] = x * x * (3f - 2f * x)
         }
 
-        // snap mask edges onto the real edges of the photo
         val guide = FloatArray(n)
         val base = smalls[subj]
         for (i in 0 until n) guide[i] = gray(base.px[i]) / 255f
@@ -407,33 +511,47 @@ object Merger {
         val h = src.h
         val n = w * h
         val px = src.px
-        val kCount = 48
+
+        val lum = FloatArray(n)
+        for (i in 0 until n) {
+            val p = px[i]
+            lum[i] = (((p shr 16) and 255) * 0.299f + ((p shr 8) and 255) * 0.587f +
+                (p and 255) * 0.114f) / 255f
+        }
+        val lm = lum.copyOf()
+        val tmpBuf = FloatArray(n)
+        boxBlur(lm, tmpBuf, w, h, max(2, (rMax * 0.5f).toInt()))
+        val hl = FloatArray(n)
+        for (i in 0 until n) {
+            val bright = ((lum[i] - 0.78f) / 0.22f).coerceIn(0f, 1f)
+            val spike = ((lum[i] - lm[i] - 0.08f) / 0.25f).coerceIn(0f, 1f)
+            hl[i] = bright * spike
+        }
+
+        val kCount = 64
         val rots = 8
         val tabX = FloatArray(rots * kCount)
         val tabY = FloatArray(rots * kCount)
-        val tabR = FloatArray(kCount)
         for (rot in 0 until rots) {
             for (k in 0 until kCount) {
                 val rr = sqrt((k + 0.5f) / kCount)
                 val ang = k * 2.39996323f + rot * 0.7853982f / 1.7f
                 tabX[rot * kCount + k] = rr * cos(ang)
                 tabY[rot * kCount + k] = rr * sin(ang)
-                tabR[k] = rr
             }
         }
-        val rad = FloatArray(n)
-        for (i in 0 until n) rad[i] = m[i] * rMax
         val out = IntArray(n)
         for (y in 0 until h) {
             for (x in 0 until w) {
                 val i = y * w + x
-                val r = rad[i]
+                val r = m[i] * rMax
                 if (r < 1.2f) {
                     out[i] = px[i]
                     continue
                 }
                 val rot = (x * 7 + y * 13) and 7
                 val tb = rot * kCount
+                val mi = m[i]
                 var sr = 0f
                 var sg = 0f
                 var sb = 0f
@@ -442,23 +560,22 @@ object Merger {
                     val sx = (x + tabX[tb + k] * r).toInt().coerceIn(0, w - 1)
                     val sy = (y + tabY[tb + k] * r).toInt().coerceIn(0, h - 1)
                     val si = sy * w + sx
+                    if (m[si] < mi * 0.6f - 0.05f) continue
                     val p = px[si]
-                    val pr = (p shr 16) and 255
-                    val pg = (p shr 8) and 255
-                    val pb = p and 255
-                    val lum = (pr * 3 + pg * 6 + pb) / 2550f
-                    val hl = ((lum - 0.65f) / 0.35f).coerceIn(0f, 1f)
-                    var wt = 1f + 14f * hl * hl
-                    if (rad[si] < tabR[k] * r * 0.5f) wt *= 0.06f
-                    sr += wt * pr
-                    sg += wt * pg
-                    sb += wt * pb
+                    val wt = 1f + 18f * hl[si]
+                    sr += wt * ((p shr 16) and 255)
+                    sg += wt * ((p shr 8) and 255)
+                    sb += wt * (p and 255)
                     sw += wt
                 }
-                val rr = (sr / sw).toInt().coerceIn(0, 255)
-                val gg = (sg / sw).toInt().coerceIn(0, 255)
-                val bb = (sb / sw).toInt().coerceIn(0, 255)
-                out[i] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
+                if (sw <= 0f) {
+                    out[i] = px[i]
+                } else {
+                    val rr = (sr / sw).toInt().coerceIn(0, 255)
+                    val gg = (sg / sw).toInt().coerceIn(0, 255)
+                    val bb = (sb / sw).toInt().coerceIn(0, 255)
+                    out[i] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
+                }
             }
         }
         return out
@@ -476,7 +593,8 @@ object Merger {
         blur: IntArray,
         bw: Int,
         bh: Int,
-        m: FloatArray
+        m: FloatArray,
+        gain: Float
     ) {
         val xi0 = IntArray(w)
         val xi1 = IntArray(w)
@@ -505,7 +623,7 @@ object Merger {
                 val mt = m[a0] * (1f - fx) + m[a1] * fx
                 val mb = m[b0] * (1f - fx) + m[b1] * fx
                 val mm = mt * (1f - ty) + mb * ty
-                val al = (mm * 1.6f).coerceIn(0f, 1f)
+                val al = (mm * gain).coerceIn(0f, 1f)
                 if (al <= 0.003f) continue
                 val sp = px[r * w + x]
                 val p00 = blur[a0]
@@ -542,6 +660,7 @@ object Merger {
         var baseFile: File = files[0]
         var smallPic: Pic? = null
         var maskArr: FloatArray? = null
+        var gain = 1.6f
         if (bokeh == 2) {
             progress("...")
             val d = depthMask(files, sx, sy, edge)
@@ -551,7 +670,16 @@ object Merger {
         } else if (bokeh == 1) {
             val sp = decodeMax(files[0].path, SMALL_SIDE)
             smallPic = sp
-            maskArr = radialMask(sp.w, sp.h)
+            progress("AI")
+            val deg = Saver.orientationDegrees(files[0].path)
+            val conf = aiConfidence(sp, deg)
+            val refined = if (conf != null) refineAi(sp, conf, edge) else null
+            if (refined != null) {
+                maskArr = refined
+                gain = 1.0f
+            } else {
+                maskArr = radialMask(sp.w, sp.h)
+            }
         }
         val small = smallPic
         val mask = maskArr
@@ -578,7 +706,7 @@ object Merger {
                 val rows = ey1 - ey0
                 val px = src.rows(ey0, ey1)
                 if (blur != null && small != null && mask != null) {
-                    compositeStrip(px, w, rows, ey0, h, blur, small.w, small.h, mask)
+                    compositeStrip(px, w, rows, ey0, h, blur, small.w, small.h, mask, gain)
                 }
                 finishPx(px, w, rows, color, mono)
                 out.setPixels(px, (y0 - ey0) * w, w, 0, y0, w, y1 - y0)
