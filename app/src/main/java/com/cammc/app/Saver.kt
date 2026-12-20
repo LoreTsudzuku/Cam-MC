@@ -11,17 +11,20 @@ import android.provider.MediaStore
 import java.io.File
 
 object Saver {
-    fun orientationDegrees(path: String): Int = try {
-        when (ExifInterface(path).getAttributeInt(
-            ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-        )) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270
-            else -> 0
+    fun orientationDegrees(path: String): Int {
+        PostFx.srcPath = path
+        return try {
+            when (ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+            )) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (e: Exception) {
+            0
         }
-    } catch (e: Exception) {
-        0
     }
 
     fun rawPoint(u: Float, v: Float, deg: Int): Pair<Float, Float> = when (deg) {
@@ -58,24 +61,37 @@ object Saver {
     }
 
     fun saveFinal(ctx: Context, bmp: Bitmap, deg: Int, name: String, folder: String): Boolean {
-        var out = bmp
+        var work = bmp
+        try {
+            work = PostFx.applyWb(work)
+        } catch (e: Throwable) {
+            work = bmp
+        }
         var rotated = deg == 0
         if (deg != 0) {
             try {
                 val m = Matrix()
                 m.postRotate(deg.toFloat())
-                out = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                val r = Bitmap.createBitmap(work, 0, 0, work.width, work.height, m, true)
+                if (r !== work) work.recycle()
+                work = r
                 rotated = true
-                bmp.recycle()
             } catch (e: Throwable) {
-                out = bmp
+            }
+        }
+        if (rotated) {
+            try {
+                val wm = PostFx.watermark(ctx, work, PostFx.srcPath)
+                if (wm !== work) work.recycle()
+                work = wm
+            } catch (e: Throwable) {
             }
         }
         val uri = ctx.contentResolver.insert(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, galleryValues(name, folder)
         ) ?: return false
         val ok = ctx.contentResolver.openOutputStream(uri)?.use {
-            out.compress(Bitmap.CompressFormat.JPEG, 100, it)
+            work.compress(Bitmap.CompressFormat.JPEG, 100, it)
         } ?: false
         if (ok && !rotated) writeOrientation(ctx, uri, deg)
         return ok
