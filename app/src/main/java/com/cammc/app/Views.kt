@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -16,8 +17,10 @@ import android.view.animation.OvershootInterpolator
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 class LensOpt(
     val cameraId: String?,
@@ -28,23 +31,56 @@ class LensOpt(
 
 class GridView(context: Context) : View(context) {
     var mode = 1
-    private val paint = Paint().apply {
-        color = Color.argb(170, 255, 255, 255)
+        set(v) {
+            field = v
+            invalidate()
+        }
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 255, 255, 255)
         strokeWidth = 2f
+        style = Paint.Style.STROKE
     }
+    private val spiralPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 255, 214, 80)
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
+    }
+    private val path = Path()
+    private val mat = Matrix()
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
         when (mode) {
             1 -> lines(canvas, w, h, floatArrayOf(1f / 3f, 2f / 3f))
-            2 -> lines(canvas, w, h, floatArrayOf(0.382f, 0.618f))
-            3 -> {
+            2 -> lines(canvas, w, h, floatArrayOf(0.25f, 0.5f, 0.75f))
+            3 -> lines(canvas, w, h, floatArrayOf(0.382f, 0.618f))
+            4 -> spiral(canvas, w, h)
+            5 -> triangle(canvas, w, h)
+            6 -> {
                 canvas.drawLine(0f, 0f, w, h, paint)
                 canvas.drawLine(w, 0f, 0f, h, paint)
                 canvas.drawLine(w / 2, 0f, w / 2, h, paint)
                 canvas.drawLine(0f, h / 2, w, h / 2, paint)
+            }
+            7 -> {
+                canvas.drawLine(w / 2, 0f, w / 2, h, paint)
+                canvas.drawLine(0f, h / 2, w, h / 2, paint)
+                canvas.drawCircle(w / 2, h / 2, min(w, h) * 0.08f, paint)
+            }
+            8 -> perspective(canvas, w, h)
+            9 -> {
+                val s = min(w, h)
+                val l = (w - s) / 2f
+                val t = (h - s) / 2f
+                canvas.drawRect(l, t, l + s, t + s, paint)
+            }
+            10 -> {
+                val bh = min(h, w * 9f / 16f)
+                val t = (h - bh) / 2f
+                canvas.drawRect(0f, t, w, t + bh, paint)
             }
         }
     }
@@ -54,6 +90,68 @@ class GridView(context: Context) : View(context) {
             canvas.drawLine(w * x, 0f, w * x, h, paint)
             canvas.drawLine(0f, h * x, w, h * x, paint)
         }
+    }
+
+    private fun triangle(canvas: Canvas, w: Float, h: Float) {
+        canvas.drawLine(0f, 0f, w, h, paint)
+        val len2 = w * w + h * h
+        val t1 = (w * w) / len2
+        canvas.drawLine(w, 0f, t1 * w, t1 * h, paint)
+        val t2 = (h * h) / len2
+        canvas.drawLine(0f, h, t2 * w, t2 * h, paint)
+    }
+
+    private fun perspective(canvas: Canvas, w: Float, h: Float) {
+        val cx = w / 2f
+        val cy = h / 2f
+        for (i in 0 until 16) {
+            val a = Math.PI * 2.0 * i / 16.0
+            val c = cos(a).toFloat()
+            val s = sin(a).toFloat()
+            val tx = if (abs(c) > 0.0001f) (w / 2f) / abs(c) else Float.MAX_VALUE
+            val ty = if (abs(s) > 0.0001f) (h / 2f) / abs(s) else Float.MAX_VALUE
+            val t = min(tx, ty)
+            canvas.drawLine(cx, cy, cx + c * t, cy + s * t, paint)
+        }
+    }
+
+    private fun spiral(canvas: Canvas, w: Float, h: Float) {
+        val phi = 1.618034f
+        var x = 0f
+        var y = 0f
+        var rw = phi
+        var rh = 1f
+        path.reset()
+        for (i in 0 until 10) {
+            when (i % 4) {
+                0 -> {
+                    val s = rh
+                    path.arcTo(RectF(x, y, x + 2 * s, y + 2 * s), 180f, 90f, i == 0)
+                    x += s
+                    rw -= s
+                }
+                1 -> {
+                    val s = rw
+                    path.arcTo(RectF(x - s, y, x + s, y + 2 * s), 270f, 90f, false)
+                    y += s
+                    rh -= s
+                }
+                2 -> {
+                    val s = rh
+                    path.arcTo(RectF(x + rw - s, y, x + rw + s, y + 2 * s), 270f, -90f, false)
+                    rw -= s
+                }
+                else -> {
+                    val s = rw
+                    path.arcTo(RectF(x, y + rh - 2 * s, x + 2 * s, y + rh), 90f, 90f, false)
+                    rh -= s
+                }
+            }
+        }
+        mat.reset()
+        mat.setScale(w / phi, h)
+        path.transform(mat)
+        canvas.drawPath(path, spiralPaint)
     }
 }
 
@@ -93,6 +191,10 @@ class ShutterView(context: Context) : View(context) {
             field = value
             animateTo(target())
         }
+    var onBurst: ((Boolean) -> Unit)? = null
+    private var downX = 0f
+    private var bursting = false
+    private val slop = 36f * context.resources.displayMetrics.density
     private var innerScale = 0.80f
     private var anim: ValueAnimator? = null
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -127,6 +229,49 @@ class ShutterView(context: Context) : View(context) {
         val was = isPressed
         super.setPressed(pressed)
         if (was != pressed) animateTo(target())
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (!isEnabled && !bursting) return true
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                bursting = false
+                isPressed = true
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!bursting && onBurst != null && ev.x < downX - slop) {
+                    bursting = true
+                    onBurst?.invoke(true)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                isPressed = false
+                if (bursting) {
+                    bursting = false
+                    onBurst?.invoke(false)
+                } else {
+                    val inside = ev.x >= 0f && ev.x <= width && ev.y >= 0f && ev.y <= height
+                    if (inside) performClick()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isPressed = false
+                if (bursting) {
+                    bursting = false
+                    onBurst?.invoke(false)
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(ev)
+    }
+
+    override fun performClick(): Boolean {
+        return super.performClick()
     }
 
     override fun onDraw(canvas: Canvas) {
