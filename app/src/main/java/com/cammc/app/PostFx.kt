@@ -181,7 +181,7 @@ object PostFx {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         if (mode == 3) {
-            val bmp = if (src.isMutable) src else src.copy(Bitmap.Config.ARGB_8888, true)
+            val bmp = if (src.isMutable) src else (src.copy(Bitmap.Config.ARGB_8888, true) ?: return src)
             val c = Canvas(bmp)
             paint.setShadowLayer(unit * 0.25f, 0f, unit * 0.08f, Color.argb(200, 0, 0, 0))
             paint.color = Color.WHITE
