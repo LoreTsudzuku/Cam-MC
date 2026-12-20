@@ -21,6 +21,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
@@ -33,10 +34,34 @@ class MainActivity : CamCore() {
     private val buttons = mutableMapOf<String, Button>()
     private var doneRunnable: Runnable? = null
     private var msgRunnable: Runnable? = null
+    private var extraSpec: PanelSpec? = null
     private val cActive = Color.parseColor("#4F8CFF")
     private val cOn = Color.parseColor("#34C759")
     private val cRed = Color.parseColor("#FF453A")
     private val cWarm = Color.parseColor("#FF9F0A")
+
+    private val locLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+            val ok = res.values.any { it }
+            if (ok) {
+                PostFx.wmLocation = true
+                PostFx.refreshLocation(this)
+                say("Location ON: uses the phone's last known position", true)
+            } else {
+                PostFx.wmLocation = false
+                say("Location permission was denied", true)
+            }
+            SettingsUi.refresh()
+        }
+
+    fun askLocation() {
+        locLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        )
+    }
 
     // ---------- look helpers ----------
     private fun glass(tint: Int?, round: Boolean, rDp: Int = 22, clear: Boolean = false): Drawable =
@@ -180,18 +205,21 @@ class MainActivity : CamCore() {
         previewView = nv
         previewCompat = compat
         preview?.setSurfaceProvider(nv.surfaceProvider)
-        applyBwPreview()
+        applyPreviewFilter()
     }
 
     override fun syncPreviewMode() {
         if (!uiReady) return
-        if (previewCompat != bwOn) swapPreview(bwOn) else applyBwPreview()
+        val need = bwOn || Extras.previewMatrix(this) != null
+        if (previewCompat != need) swapPreview(need) else applyPreviewFilter()
     }
 
-    private fun applyBwPreview() {
-        if (bwOn && previewCompat) {
+    private fun applyPreviewFilter() {
+        val wb = Extras.previewMatrix(this)
+        if (previewCompat && (bwOn || wb != null)) {
             val cm = ColorMatrix()
-            cm.setSaturation(0f)
+            if (bwOn) cm.setSaturation(0f)
+            if (wb != null) cm.postConcat(wb)
             val p = Paint()
             p.colorFilter = ColorMatrixColorFilter(cm)
             previewView.setLayerType(View.LAYER_TYPE_HARDWARE, p)
@@ -297,6 +325,14 @@ class MainActivity : CamCore() {
 
     private fun configurePanel(name: String) {
         val s = panelBox.slider
+        val spec = extraSpec
+        if (spec != null) {
+            s.maxValue = spec.max
+            s.progress = spec.progress
+            panelBox.valueText.text = spec.label(s.progress)
+            panelBox.setHintText(spec.hint)
+            return
+        }
         var hint = ""
         when (name) {
             "ISO" -> {
@@ -349,6 +385,7 @@ class MainActivity : CamCore() {
     }
 
     private fun select(name: String) {
+        SettingsUi.close(this)
         if (active == name) {
             active = null
             closePanel()
@@ -357,6 +394,7 @@ class MainActivity : CamCore() {
         }
         active = name
         if (name == "EV") evHint = false
+        extraSpec = Extras.panel(this, name)
         panelBox.clearField()
         openPanel()
         configurePanel(name)
@@ -365,6 +403,13 @@ class MainActivity : CamCore() {
 
     private fun onSlider(p: Int, fromUser: Boolean) {
         val name = active ?: return
+        val spec = extraSpec
+        if (spec != null) {
+            panelBox.valueText.text = spec.label(p)
+            if (fromUser) spec.onSlide(p)
+            refreshButtons()
+            return
+        }
         panelBox.valueText.text = labelFor(name, p)
         if (!fromUser) return
         when (name) {
@@ -415,7 +460,10 @@ class MainActivity : CamCore() {
 
     private fun submitTyped(t: String) {
         val name = active ?: return
-        if (applyTyped(name, t)) {
+        val spec = extraSpec
+        val ok = if (spec != null) spec.onType(t) else applyTyped(name, t)
+        if (ok) {
+            if (spec != null) extraSpec = Extras.panel(this, name)
             configurePanel(name)
             panelBox.clearField()
             panelBox.hideKeyboard()
@@ -441,10 +489,18 @@ class MainActivity : CamCore() {
         buttons[name] = b
     }
 
+    private fun addExtras(slot: Int) {
+        for (d in Extras.defs(this, slot, ::select)) {
+            addButton(d.name) { d.onTap() }
+        }
+    }
+
     override fun setupControls() {
         detectCaps()
         bar.removeAllViews()
         buttons.clear()
+
+        addExtras(0)
 
         if (hasManual) {
             addButton("ISO") { select("ISO") }
@@ -566,6 +622,7 @@ class MainActivity : CamCore() {
             applyOptions()
             refreshButtons()
         }
+        addExtras(1)
         addButton("CAP") {
             speedIndex = (speedIndex + 1) % speedNames.size
             buildImageCapture()
@@ -611,7 +668,7 @@ class MainActivity : CamCore() {
             refreshButtons()
             say(
                 when (bokehNames[bokehIndex]) {
-                    "RADIAL" -> "RADIAL: sharp center, blurred edges with disc bokeh. Set blur with APERT (JPEG)"
+                    "RADIAL" -> "RADIAL: AI cutout with round bokeh behind your subject (JPEG)"
                     "DEPTH" -> "DEPTH: tap your subject on the preview, hold still, then press CLICK (JPEG)"
                     else -> "BOKEH OFF"
                 },
@@ -634,7 +691,6 @@ class MainActivity : CamCore() {
         addButton("GRID") {
             gridMode = (gridMode + 1) % gridNames.size
             grid.mode = gridMode
-            grid.invalidate()
             refreshButtons()
         }
         addButton("SOUND") {
@@ -715,6 +771,7 @@ class MainActivity : CamCore() {
                 true
             )
         }
+        addExtras(2)
         updateBottomRow()
         refreshButtons()
         updateMeterMark()
@@ -755,6 +812,11 @@ class MainActivity : CamCore() {
     override fun refreshButtons() {
         if (!uiReady) return
         for ((name, b) in buttons) {
+            if (Extras.isExtra(name)) {
+                b.text = Extras.label(this, name)
+                b.background = glass(Extras.tint(this, name), false, 22)
+                continue
+            }
             when (name) {
                 "AE" -> b.text = if (aeLock) "AE-L" else "AE-C"
                 "AF" -> b.text = if (afLock) "AF-L" else "AF-C"
@@ -880,7 +942,7 @@ class MainActivity : CamCore() {
             .setDuration(220)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
-                focusRing.animate().alpha(0f).setStartDelay(800).setDuration(400)
+                focusRing.animate().alpha(0f).setStartDelay(1800).setDuration(400)
                     .withEndAction { focusRing.visibility = View.GONE }
                     .start()
             }
@@ -950,6 +1012,7 @@ class MainActivity : CamCore() {
 
         shutterBtn = ShutterView(this).apply {
             setOnClickListener { takePhoto() }
+            onBurst = { start -> Extras.burst(this@MainActivity, start) }
         }
         root.addView(
             shutterBtn,
