@@ -2,7 +2,9 @@ package com.cammc.app
 
 import android.content.ContentValues
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
@@ -49,6 +51,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
@@ -137,7 +140,10 @@ abstract class CamCore : AppCompatActivity() {
     internal val ratioValues = listOf(3f / 4f, 2f / 3f, 9f / 16f, 1f, 0.75f)
     internal var ratioIndex = 0
     internal var customRatio = 0.75f
-    internal val gridNames = listOf("OFF", "3x3", "GOLD", "DIAG")
+    internal val gridNames = listOf(
+        "OFF", "3x3", "4x4", "GOLD", "SPIRAL", "TRIANGLE",
+        "DIAG", "CROSS", "PERSP", "SQUARE", "16:9"
+    )
     internal var gridMode = 1
     internal var formatList = mutableListOf(ImageCapture.OUTPUT_FORMAT_JPEG)
     internal var formatIndex = 0
@@ -168,6 +174,8 @@ abstract class CamCore : AppCompatActivity() {
     internal var hwMeter = false
     internal var meterOffset = 0
     internal var meterLoopOn = false
+    internal var tapExpLoops = 0
+    internal var tapExpStable = 0
     internal var hiRes = false
     internal val lookNames = listOf("STD", "NATURAL", "NEUTRAL")
     internal var lookIndex = 0
@@ -803,7 +811,7 @@ abstract class CamCore : AppCompatActivity() {
         applyOptions()
     }
 
-    // ---------- metering and focus ----------
+    // ---------- tap focus, tap exposure and metering ----------
     internal fun mPoint(u: Float, v: Float, size: Float): MeteringPoint {
         val vw = previewView.width.toFloat()
         val vh = previewView.height.toFloat()
@@ -814,41 +822,118 @@ abstract class CamCore : AppCompatActivity() {
         }
     }
 
+    internal fun ringColor(c: Int) {
+        if (!::focusRing.isInitialized) return
+        (focusRing.background as? GradientDrawable)?.setStroke(dp(2), c)
+    }
+
     internal fun tapFocusMeter(mode: String) {
         val cam = camera ?: return
         val wantAf = manualFocus == null
-        val effMode = if (hwMeter) mode else "MATRIX"
+        val wantAe = manualIso == null && !aeLock
         meterRestore?.let { uiHandler.removeCallbacks(it) }
+        stopTapExposure()
+        ringColor(Color.WHITE)
         try {
-            val af = mPoint(subjU, subjV, 0.15f)
-            val builder: FocusMeteringAction.Builder? = when (effMode) {
-                "CENTER", "SPOT" -> {
-                    val ae = if (effMode == "CENTER") mPoint(0.5f, 0.5f, 0.6f)
-                    else mPoint(meterU, meterV, 0.05f)
-                    if (wantAf) {
-                        FocusMeteringAction.Builder(af, FocusMeteringAction.FLAG_AF)
-                            .addPoint(ae, FocusMeteringAction.FLAG_AE)
-                    } else {
-                        FocusMeteringAction.Builder(ae, FocusMeteringAction.FLAG_AE)
-                            .disableAutoCancel()
-                    }
-                }
-                else -> {
-                    if (wantAf) FocusMeteringAction.Builder(af, FocusMeteringAction.FLAG_AF)
-                    else null
-                }
+            val tap = mPoint(subjU, subjV, 0.12f)
+            val aePoint = when {
+                !hwMeter -> tap
+                mode == "CENTER" -> mPoint(0.5f, 0.5f, 0.6f)
+                mode == "SPOT" -> mPoint(meterU, meterV, 0.05f)
+                else -> tap
+            }
+            val hwAe = hwMeter && wantAe
+            var builder: FocusMeteringAction.Builder? = null
+            if (wantAf) {
+                builder = FocusMeteringAction.Builder(tap, FocusMeteringAction.FLAG_AF)
+                if (hwAe) builder.addPoint(aePoint, FocusMeteringAction.FLAG_AE)
+            } else if (hwAe) {
+                builder = FocusMeteringAction.Builder(aePoint, FocusMeteringAction.FLAG_AE)
             }
             if (builder != null) {
-                if (afLock) builder.disableAutoCancel()
-                cam.cameraControl.startFocusAndMetering(builder.build())
+                if (afLock || !wantAf) builder.disableAutoCancel()
+                val fut = cam.cameraControl.startFocusAndMetering(builder.build())
+                fut.addListener({
+                    try {
+                        val r = fut.get()
+                        ringColor(
+                            if (!wantAf) Color.parseColor("#FFD54F")
+                            else if (r.isFocusSuccessful) Color.parseColor("#34C759")
+                            else Color.parseColor("#FF453A")
+                        )
+                    } catch (e: CancellationException) {
+                    } catch (e: Exception) {
+                        ringColor(Color.parseColor("#FF453A"))
+                    }
+                }, ContextCompat.getMainExecutor(this))
+            } else {
+                ringColor(Color.parseColor("#FFD54F"))
             }
-            if (wantAf && effMode != "MATRIX") {
+            if (wantAe && !hwMeter && evSupported && meterIndex == 0) startTapExposure()
+            if (hwMeter && wantAf && mode != "MATRIX") {
                 val r = Runnable { applyHwMeter() }
                 meterRestore = r
                 uiHandler.postDelayed(r, 5400L)
             }
         } catch (e: Exception) {
         }
+    }
+
+    internal val tapExpTick: Runnable = object : Runnable {
+        override fun run() {
+            if (tapExpLoops <= 0) return
+            tapExpLoops--
+            try {
+                tapExpStep()
+            } catch (e: Exception) {
+            }
+            if (tapExpLoops > 0) uiHandler.postDelayed(this, 260L)
+        }
+    }
+
+    internal fun startTapExposure() {
+        meterU = subjU
+        meterV = subjV
+        tapExpLoops = 14
+        tapExpStable = 0
+        uiHandler.removeCallbacks(tapExpTick)
+        uiHandler.postDelayed(tapExpTick, 350L)
+    }
+
+    internal fun stopTapExposure() {
+        tapExpLoops = 0
+        uiHandler.removeCallbacks(tapExpTick)
+    }
+
+    private fun tapExpStep() {
+        if (manualIso != null || aeLock || bracketing || capturing || merging) {
+            tapExpLoops = 0
+            return
+        }
+        val pv = previewView
+        if (pv.width == 0 || pv.height == 0) return
+        val bmp = pv.bitmap ?: return
+        val lum = regionLuma(bmp, "SPOT")
+        bmp.recycle()
+        if (lum < 0f) return
+        val userStops = evIndex * evStep
+        val target = (118.0 * Math.pow(2.0, (userStops / 2.2f).toDouble()))
+            .toFloat().coerceIn(30f, 225f)
+        val errStops = (2.2 * Math.log((target / max(lum, 1f)).toDouble()) / Math.log(2.0)).toFloat()
+        if (abs(errStops) < 0.12f) {
+            tapExpStable++
+            if (tapExpStable >= 3) tapExpLoops = 0
+            return
+        }
+        tapExpStable = 0
+        val step = errStops * 0.6f / evStep
+        var delta = Math.round(step).coerceIn(-3, 3)
+        if (delta == 0 && abs(errStops) > 0.2f) delta = if (errStops > 0f) 1 else -1
+        if (delta == 0) return
+        val newOff = (meterOffset + delta).coerceIn(evMin - evIndex, evMax - evIndex)
+        if (newOff == meterOffset) return
+        meterOffset = newOff
+        applyEv()
     }
 
     internal fun applyHwMeter() {
@@ -1058,6 +1143,7 @@ abstract class CamCore : AppCompatActivity() {
         analysis = null
         timerIndex = 0
         cancelTimer()
+        stopTapExposure()
         if (torchOn) {
             torchOn = false
             try {
@@ -1071,6 +1157,7 @@ abstract class CamCore : AppCompatActivity() {
         syncPreviewMode()
         applyOverlayState()
         updateMeterMark()
+        Extras.onReset(this)
     }
 
     internal fun resetAll(resetZoom: Boolean) {
@@ -1206,6 +1293,7 @@ abstract class CamCore : AppCompatActivity() {
 
     internal fun doCapture() {
         if (bracketing || merging || capturing) return
+        if (Extras.capture(this)) return
         when (bracket2Modes[bracket2Index]) {
             "STK3" -> { runBracket(0, 3, true); return }
             "STK5" -> { runBracket(0, 5, true); return }
