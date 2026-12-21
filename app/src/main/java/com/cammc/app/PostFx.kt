@@ -148,7 +148,7 @@ object PostFx {
                     else "1/" + Math.round(1.0 / et) + "s"
                 )
             }
-            val iso = ex.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0)
+            val iso = ex.getAttributeInt("ISOSpeedRatings", 0)
             if (iso > 0) parts.add("ISO$iso")
             parts.joinToString(" ")
         } catch (e: Exception) {
