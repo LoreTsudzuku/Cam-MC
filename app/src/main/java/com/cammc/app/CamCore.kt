@@ -582,7 +582,7 @@ abstract class CamCore : AppCompatActivity() {
                 isoMin = isoR.lower
                 isoMax = isoR.upper
                 ssMin = ssR.lower
-                ssMax = minOf(ssR.upper, 1_000_000_000L)
+                ssMax = minOf(ssR.upper, 30_000_000_000L)
                 hasManual = true
             }
             val minFocus = info.getCameraCharacteristic(
