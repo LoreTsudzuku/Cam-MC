@@ -235,7 +235,7 @@ internal object SettingsUi {
 }
 
 internal object Extras {
-    private val names = setOf("SETTINGS", "WB K", "TINT")
+    private val names = setOf("SETTINGS", "WB K", "TINT", "LONG", "BURST")
     private val blue = Color.parseColor("#4F8CFF")
     private val green = Color.parseColor("#34C759")
 
@@ -249,6 +249,15 @@ internal object Extras {
                 l.add(ExtraDef("WB K", 1) { select("WB K") })
                 l.add(ExtraDef("TINT", 1) { select("TINT") })
             }
+            2 -> {
+                l.add(ExtraDef("LONG", 2) { LongExp.cycle(core) })
+                l.add(ExtraDef("BURST", 2) {
+                    core.say(
+                        "BURST: slide the CLICK button to the left and hold. Release to stop. CAP FAST makes it quicker",
+                        true
+                    )
+                })
+            }
         }
         return l
     }
@@ -256,6 +265,7 @@ internal object Extras {
     fun label(core: CamCore, name: String): String = when (name) {
         "WB K" -> if (PostFx.wbK == 0) "WB K" else "WB ${PostFx.wbK}K"
         "TINT" -> if (PostFx.wbTint == 0) "TINT" else String.format(Locale.US, "TINT %+d", PostFx.wbTint)
+        "LONG" -> LongExp.label()
         else -> name
     }
 
@@ -263,6 +273,7 @@ internal object Extras {
         "SETTINGS" -> if (SettingsUi.isOpen) blue else null
         "WB K" -> if (core.active == name) blue else if (PostFx.wbK != 0) green else null
         "TINT" -> if (core.active == name) blue else if (PostFx.wbTint != 0) green else null
+        "LONG" -> if (LongExp.index != 0) green else null
         else -> null
     }
 
@@ -323,6 +334,7 @@ internal object Extras {
     fun previewMatrix(core: CamCore): ColorMatrix? = PostFx.previewMatrix()
 
     fun capture(core: CamCore): Boolean {
+        if (LongExp.capture(core)) return true
         val needWb = PostFx.wbGains() != null
         val needWm = PostFx.wmMode != 0
         if (!needWb && !needWm) return false
@@ -374,11 +386,12 @@ internal object Extras {
     }
 
     fun burst(core: CamCore, start: Boolean) {
-        if (start) core.say("Burst mode arrives in the next step", true)
+        Burst.run(core, start)
     }
 
     fun onReset(core: CamCore) {
         PostFx.resetWb()
+        LongExp.reset()
         core.syncPreviewMode()
     }
 }
