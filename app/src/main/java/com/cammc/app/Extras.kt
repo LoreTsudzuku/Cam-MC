@@ -235,7 +235,7 @@ internal object SettingsUi {
 }
 
 internal object Extras {
-    private val names = setOf("SETTINGS", "WB K", "TINT", "LONG", "BURST")
+    private val names = setOf("SETTINGS", "WB K", "TINT", "LONG", "BURST", "HQ", "Boost")
     private val blue = Color.parseColor("#4F8CFF")
     private val green = Color.parseColor("#34C759")
 
