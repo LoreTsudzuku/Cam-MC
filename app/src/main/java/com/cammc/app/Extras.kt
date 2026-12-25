@@ -235,7 +235,9 @@ internal object SettingsUi {
 }
 
 internal object Extras {
-    private val names = setOf("SETTINGS", "WB K", "TINT", "LONG", "BURST", "HQ", "Boost")
+    private val names = setOf(
+        "SETTINGS", "WB K", "TINT", "LONG", "BURST", "NIGHT", "SUPER", "HQ", "BOOST"
+    )
     private val blue = Color.parseColor("#4F8CFF")
     private val green = Color.parseColor("#34C759")
 
@@ -251,6 +253,10 @@ internal object Extras {
             }
             2 -> {
                 l.add(ExtraDef("LONG", 2) { LongExp.cycle(core) })
+                l.add(ExtraDef("NIGHT", 2) { NightSr.cycleNight(core) })
+                l.add(ExtraDef("SUPER", 2) { NightSr.cycleSuper(core) })
+                l.add(ExtraDef("BOOST", 2) { Boost.cycle(core) })
+                l.add(ExtraDef("HQ", 2) { Boost.toggleHq(core) })
                 l.add(ExtraDef("BURST", 2) {
                     core.say(
                         "BURST: slide the CLICK button to the left and hold. Release to stop. CAP FAST makes it quicker",
@@ -266,6 +272,10 @@ internal object Extras {
         "WB K" -> if (PostFx.wbK == 0) "WB K" else "WB ${PostFx.wbK}K"
         "TINT" -> if (PostFx.wbTint == 0) "TINT" else String.format(Locale.US, "TINT %+d", PostFx.wbTint)
         "LONG" -> LongExp.label()
+        "NIGHT" -> NightSr.nightLabel()
+        "SUPER" -> NightSr.superLabel()
+        "BOOST" -> Boost.label()
+        "HQ" -> if (Boost.hqOn) "HQ ON" else "HQ OFF"
         else -> name
     }
 
@@ -274,6 +284,10 @@ internal object Extras {
         "WB K" -> if (core.active == name) blue else if (PostFx.wbK != 0) green else null
         "TINT" -> if (core.active == name) blue else if (PostFx.wbTint != 0) green else null
         "LONG" -> if (LongExp.index != 0) green else null
+        "NIGHT" -> if (NightSr.nightIndex != 0) green else null
+        "SUPER" -> if (NightSr.superIndex != 0) green else null
+        "BOOST" -> if (Boost.index != 0) green else null
+        "HQ" -> if (Boost.hqOn) green else null
         else -> null
     }
 
@@ -334,7 +348,10 @@ internal object Extras {
     fun previewMatrix(core: CamCore): ColorMatrix? = PostFx.previewMatrix()
 
     fun capture(core: CamCore): Boolean {
+        Boost.applyNow(core)
         if (LongExp.capture(core)) return true
+        if (NightSr.capture(core)) return true
+        if (Boost.capture(core)) return true
         val needWb = PostFx.wbGains() != null
         val needWm = PostFx.wmMode != 0
         if (!needWb && !needWm) return false
@@ -392,6 +409,8 @@ internal object Extras {
     fun onReset(core: CamCore) {
         PostFx.resetWb()
         LongExp.reset()
+        NightSr.reset()
+        Boost.reset()
         core.syncPreviewMode()
     }
 }
