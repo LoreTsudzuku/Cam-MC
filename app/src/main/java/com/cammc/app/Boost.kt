@@ -5,6 +5,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
 import android.os.Looper
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -30,10 +31,10 @@ internal object Boost {
 
     fun toggleHq(core: CamCore) {
         hqOn = !hqOn
-        core.applyOptions()
+        if (hqOn) applyNow(core) else core.applyOptions()
         core.refreshButtons()
         core.say(
-            if (hqOn) "HQ ON: maximum camera processing on every photo. If the preview gets slow, turn it off"
+            if (hqOn) "HQ ON: maximum camera processing on every photo"
             else "HQ OFF: the phone's normal processing",
             true
         )
@@ -49,6 +50,17 @@ internal object Boost {
             else "BOOST: takes ${counts[index]} frames, aligns and merges them for a cleaner photo. Hold steady",
             true
         )
+    }
+
+    fun applyNow(core: CamCore) {
+        if (!hqOn) return
+        val cam = core.camera ?: return
+        try {
+            val b = CaptureRequestOptions.Builder()
+            hq(core, b)
+            Camera2CameraControl.from(cam.cameraControl).addCaptureRequestOptions(b.build())
+        } catch (e: Exception) {
+        }
     }
 
     fun hq(core: CamCore, b: CaptureRequestOptions.Builder) {
@@ -160,6 +172,7 @@ internal object Boost {
                 if (i == 0 && lockAe) {
                     core.aeLock = true
                     core.applyOptions()
+                    applyNow(core)
                 }
                 val tf = File(core.cacheDir, "bs_${stamp}_$i.jpg")
                 core.shootToFile(tf) { ok ->
