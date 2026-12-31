@@ -35,6 +35,7 @@ class MainActivity : CamCore() {
     private var doneRunnable: Runnable? = null
     private var msgRunnable: Runnable? = null
     private var extraSpec: PanelSpec? = null
+    private lateinit var shakeMeter: ShakeMeterView
     private val cActive = Color.parseColor("#4F8CFF")
     private val cOn = Color.parseColor("#34C759")
     private val cRed = Color.parseColor("#FF453A")
@@ -174,7 +175,7 @@ class MainActivity : CamCore() {
         shutterBtn.busy = false
         val r = Runnable { statusCircle.setIdle() }
         doneRunnable = r
-        uiHandler.postDelayed(r, 1600L)
+        uiHandler.postDelayed(r, 1800L)
     }
 
     override fun finishFail(msg: String) {
@@ -250,12 +251,20 @@ class MainActivity : CamCore() {
         val fw = frame.layoutParams?.width ?: 0
         val frameBottom = dp(56) + fh
         val screenW = rootView.width
+        val side = max(0, (screenW - fw) / 2) + dp(10)
         histView.layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            leftMargin = max(0, (screenW - fw) / 2) + dp(10)
+            leftMargin = side
             topMargin = max(dp(60), frameBottom - dp(86) - dp(10))
+        }
+        shakeMeter.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            rightMargin = side
+            topMargin = dp(56) + dp(10)
         }
         countdown.layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
@@ -288,7 +297,7 @@ class MainActivity : CamCore() {
         }
     }
 
-    // ---------- panel ----------
+    // ---------- slider panel ----------
     private fun openPanel() {
         panelBox.animate().cancel()
         if (panelBox.visibility != View.VISIBLE) {
@@ -384,8 +393,9 @@ class MainActivity : CamCore() {
         panelBox.setHintText(hint)
     }
 
-    private fun select(name: String) {
+    internal fun select(name: String) {
         SettingsUi.close(this)
+        GroupUi.close(this)
         if (active == name) {
             active = null
             closePanel()
@@ -474,11 +484,13 @@ class MainActivity : CamCore() {
         }
     }
 
-    // ---------- buttons ----------
+    // ---------- ring buttons ----------
     private fun addButton(name: String, onClick: () -> Unit) {
         val b = pillButton(name)
         b.setOnClickListener {
             sfx.tap()
+            if (name != "SETTINGS") SettingsUi.close(this)
+            if (name != GroupUi.openName) GroupUi.close(this)
             onClick()
             b.post { ring.centerOn(b) }
         }
@@ -489,18 +501,10 @@ class MainActivity : CamCore() {
         buttons[name] = b
     }
 
-    private fun addExtras(slot: Int) {
-        for (d in Extras.defs(this, slot, ::select)) {
-            addButton(d.name) { d.onTap() }
-        }
-    }
-
     override fun setupControls() {
         detectCaps()
         bar.removeAllViews()
         buttons.clear()
-
-        addExtras(0)
 
         if (hasManual) {
             addButton("ISO") { select("ISO") }
@@ -560,298 +564,80 @@ class MainActivity : CamCore() {
             else ""
             say(base + extra, true)
         }
-        addButton("PEAK") {
-            peakIndex = (peakIndex + 1) % 3
-            syncAnalysis()
-            refreshButtons()
-            say(
-                when (peakIndex) {
-                    1 -> "PEAK GREEN: neon green on the sharpest edges. Tune it with PEAK LVL"
-                    2 -> "PEAK EDGES: white outline on all strong edges"
-                    else -> "Peaking off"
-                },
-                true
-            )
+        addButton("WB") { GroupUi.toggle(this, "WB") }
+        if (bracketModes.size > 1 || bracket1Modes.size > 1 || bracket2Modes.size > 1) {
+            addButton("BRACKET") { GroupUi.toggle(this, "BRACKET") }
         }
-        addButton("PKLVL") { select("PKLVL") }
-        addButton("HIST") {
-            histIndex = (histIndex + 1) % 7
-            syncAnalysis()
-            refreshButtons()
-            val names = arrayOf("off", "LUMA", "RGB", "RED", "GREEN", "BLUE", "WAVEFORM")
-            say("Histogram: ${names[histIndex]}", false)
-        }
+        addButton("MULTI") { GroupUi.toggle(this, "MULTI") }
+        addButton("ASSIST") { GroupUi.toggle(this, "ASSIST") }
+        addButton("LOOK") { GroupUi.toggle(this, "LOOK") }
+        addButton("QUALITY") { GroupUi.toggle(this, "QUALITY") }
         if (hasTorch) addButton("TORCH") { toggleTorch() }
-        addButton("TIMER") {
-            timerIndex = (timerIndex + 1) % timerSecs.size
-            refreshButtons()
-            say(
-                if (timerIndex == 0) "Timer off"
-                else "Timer ${timerSecs[timerIndex]}s: press CLICK, tap it again to cancel",
-                true
-            )
-        }
-        addButton("LIGHT") {
-            lightIndex = (lightIndex + 1) % 3
-            buildPreview()
-            bindCamera()
-            refreshButtons()
-            say(
-                when (lightIndex) {
-                    1 -> "LIGHT SMOOTH: steadier preview, darker in dim light"
-                    2 -> "LIGHT NIGHT: brighter preview in dim light, may smear when you move"
-                    else -> "LIGHT AUTO: the phone decides (default)"
-                },
-                true
-            )
-        }
-        if (lookSupported) addButton("LOOK") {
-            lookIndex = (lookIndex + 1) % lookNames.size
-            applyOptions()
-            refreshButtons()
-            say(
-                when (lookIndex) {
-                    1 -> "NATURAL: effects off, sRGB tone curve, mild sharpening"
-                    2 -> "NEUTRAL: like NATURAL, with sharpening off if supported"
-                    else -> "STD: phone default processing"
-                }
-            )
-        }
-        if (awbList.size > 1) addButton("WB") {
-            awbIndex = (awbIndex + 1) % awbList.size
-            applyOptions()
-            refreshButtons()
-        }
-        addExtras(1)
-        addButton("CAP") {
-            speedIndex = (speedIndex + 1) % speedNames.size
-            buildImageCapture()
-            bindCamera()
-            refreshButtons()
-            say(
-                when (speedNames[speedIndex]) {
-                    "FAST" -> "FAST: quicker capture, lighter processing (JPEG)"
-                    "ZSL" -> "ZSL: saves the frame you see in the preview (JPEG)"
-                    else -> "QUAL: slower capture, maximum quality (JPEG)"
-                },
-                true
-            )
-        }
-        if (hiResSupported) addButton("HI-RES") {
-            hiRes = !hiRes
-            buildImageCapture()
-            bindCamera()
-            refreshButtons()
-            uiHandler.postDelayed({
-                val s = imageCapture?.resolutionInfo?.resolution
-                val txt = if (s != null) {
-                    val mp = String.format("%.1f", s.width * s.height / 1_000_000f)
-                    "${s.width}x${s.height} (~$mp MP)"
-                } else "unknown size"
-                say("HI-RES ${if (hiRes) "ON" else "OFF"}: photo size $txt", true)
-            }, 700L)
-        }
-        addButton("COLOR") {
-            colorIndex = (colorIndex + 1) % colorNames.size
-            refreshButtons()
-            say(
-                when (colorIndex) {
-                    1 -> "COLOR SOFT: lower saturation, reds pulled back, mild sharpening (JPEG)"
-                    2 -> "COLOR NATURAL: stronger toning down of colors and reds (JPEG)"
-                    else -> "COLOR OFF: photo saved exactly as the phone made it"
-                },
-                true
-            )
-        }
-        addButton("BOKEH") {
-            bokehIndex = (bokehIndex + 1) % bokehNames.size
-            refreshButtons()
-            say(
-                when (bokehNames[bokehIndex]) {
-                    "RADIAL" -> "RADIAL: AI cutout with round bokeh behind your subject (JPEG)"
-                    "DEPTH" -> "DEPTH: tap your subject on the preview, hold still, then press CLICK (JPEG)"
-                    else -> "BOKEH OFF"
-                },
-                true
-            )
-        }
-        addButton("APERT") { select("APERT") }
-        if (hasFocus) addButton("EDGE") { select("EDGE") }
-        addButton("RATIO") {
-            ratioIndex = (ratioIndex + 1) % ratioNames.size
-            if (active == "RATIO") {
-                active = null
-                closePanel()
-            }
-            updateFrame()
-            bindCamera()
-            if (ratioIndex == 4) select("RATIO")
-            refreshButtons()
-        }
-        addButton("GRID") {
-            gridMode = (gridMode + 1) % gridNames.size
-            grid.mode = gridMode
-            refreshButtons()
-        }
-        addButton("SOUND") {
-            soundOn = !soundOn
-            sfx.enabled = soundOn
-            refreshButtons()
-            say(if (soundOn) "Sound ON" else "Sound OFF")
-        }
-        if (formatList.size > 1) addButton("FORMAT") {
-            formatIndex = (formatIndex + 1) % formatList.size
-            buildImageCapture()
-            bindCamera()
-            refreshButtons()
-            val f = formatList[formatIndex]
-            if (f != ImageCapture.OUTPUT_FORMAT_JPEG) {
-                say("${formatName(f)}: DNG saves the full sensor, ratio crop does not apply to it", true)
-            }
-        }
-        if (bracketModes.size > 1) addButton("BKT") {
-            bracketIndex = (bracketIndex + 1) % bracketModes.size
-            if (bracketIndex != 0) {
-                bracket1Index = 0
-                bracket2Index = 0
-            }
-            refreshButtons()
-            say(
-                when (bracketModes[bracketIndex]) {
-                    "EXP 3" -> "Exposure bracket: 3 shots (-1, 0, +1 EV)"
-                    "EXP 5" -> "Exposure bracket: 5 shots (-2 to +2 EV)"
-                    "FOC 3" -> "Focus bracket: 3 shots"
-                    "FOC 5" -> "Focus bracket: 5 shots"
-                    else -> "Bracketing off"
-                }
-            )
-        }
-        if (bracket1Modes.size > 1) addButton("BKT-1") {
-            bracket1Index = (bracket1Index + 1) % bracket1Modes.size
-            if (bracket1Index != 0) {
-                bracketIndex = 0
-                bracket2Index = 0
-            }
-            refreshButtons()
-            say(
-                when (bracket1Modes[bracket1Index]) {
-                    "E3F3" -> "Combined: 3 exposures x 3 focus points = 9 shots"
-                    "E3F5" -> "Combined: 3 exposures x 5 focus points = 15 shots"
-                    "E5F3" -> "Combined: 5 exposures x 3 focus points = 15 shots"
-                    "E5F5" -> "Combined: 5 exposures x 5 focus points = 25 shots"
-                    else -> "Combined bracketing off"
-                }
-            )
-        }
-        if (bracket2Modes.size > 1) addButton("BKT-2") {
-            bracket2Index = (bracket2Index + 1) % bracket2Modes.size
-            if (bracket2Index != 0) {
-                bracketIndex = 0
-                bracket1Index = 0
-            }
-            refreshButtons()
-            say(
-                when (bracket2Modes[bracket2Index]) {
-                    "STK3" -> "Focus stack: 3 shots merged into 1 photo (JPEG only)"
-                    "STK5" -> "Focus stack: 5 shots merged into 1 photo (JPEG only)"
-                    "HDR3" -> "Exposure merge: 3 shots into 1 photo (JPEG only)"
-                    "HDR5" -> "Exposure merge: 5 shots into 1 photo (JPEG only)"
-                    else -> "Auto-merge off"
-                }
-            )
-        }
-        if (bracketModes.size > 1 || bracket1Modes.size > 1) addButton("COMBINE") {
-            combineOn = !combineOn
-            refreshButtons()
-            say(
-                if (combineOn)
-                    "COMBINE ON: BKT and BKT-1 sets are merged into ONE photo and the extra shots are deleted (JPEG only)"
-                else
-                    "COMBINE OFF: every shot is saved separately in a folder",
-                true
-            )
-        }
-        addExtras(2)
+        addButton("AI") { GroupUi.toggle(this, "AI") }
+        addButton("SETTINGS") { SettingsUi.toggle(this) }
+
         updateBottomRow()
         refreshButtons()
         updateMeterMark()
         ring.refresh()
     }
 
-    private fun tintFor(name: String): Int? {
-        if (name == active) return cActive
-        if (name == "AE") return if (aeLock) cRed else null
-        if (name == "AF") return if (afLock) cRed else null
-        if (name == "TORCH") return if (torchOn) cWarm else null
-        val on = when (name) {
-            "ISO", "SHUTTER" -> manualIso != null
-            "EV" -> evIndex != 0
-            "FOCUS" -> manualFocus != null
-            "METER" -> meterIndex != 0
-            "PEAK" -> peakIndex != 0
-            "HIST" -> histIndex != 0
-            "TIMER" -> timerIndex != 0
-            "LIGHT" -> lightIndex != 0
-            "LOOK" -> lookIndex != 0
-            "WB" -> awbIndex != 0
-            "CAP" -> speedIndex != 0
-            "HI-RES" -> hiRes
-            "COLOR" -> colorIndex != 0
-            "BOKEH" -> bokehIndex != 0
-            "SOUND" -> soundOn
-            "COMBINE" -> combineOn
-            "BKT" -> bracketIndex != 0
-            "BKT-1" -> bracket1Index != 0
-            "BKT-2" -> bracket2Index != 0
-            "FORMAT" -> formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG
-            else -> false
+    private fun ringLabel(name: String): String = when (name) {
+        "AE" -> if (aeLock) "AE-L" else "AE-C"
+        "AF" -> if (afLock) "AF-L" else "AF-C"
+        "METER" -> "METER " + meterNames[meterIndex]
+        "WB" -> when {
+            PostFx.wbK != 0 -> "WB ${PostFx.wbK}K"
+            awbIndex != 0 -> "WB " + awbName(awbList[awbIndex])
+            else -> "WB"
         }
-        return if (on) cOn else null
+        "TORCH" -> if (torchOn) "TORCH ON" else "TORCH"
+        else -> name
+    }
+
+    private fun ringTint(name: String): Int? {
+        if (name == active) return cActive
+        if (GroupUi.openName == name) return cActive
+        return when (name) {
+            "SETTINGS" -> if (SettingsUi.isOpen) cActive else if (PostFx.wmMode != 0) cOn else null
+            "AE" -> if (aeLock) cRed else null
+            "AF" -> if (afLock) cRed else null
+            "TORCH" -> if (torchOn) cWarm else null
+            "ISO", "SHUTTER" -> if (manualIso != null) cOn else null
+            "EV" -> if (evIndex != 0) cOn else null
+            "FOCUS" -> if (manualFocus != null) cOn else null
+            "METER" -> if (meterIndex != 0) cOn else null
+            "WB" ->
+                if (PostFx.wbK != 0 || PostFx.wbTint != 0 || awbIndex != 0) cOn else null
+            "BRACKET" ->
+                if (bracketIndex != 0 || bracket1Index != 0 || bracket2Index != 0 || combineOn) cOn else null
+            "MULTI" ->
+                if (Stab.steadyOn || Stab.bestIndex != 0 || AiZoom.index != 0 ||
+                    LongExp.index != 0 || NightSr.nightIndex != 0 || NightSr.superIndex != 0 ||
+                    Boost.index != 0 || timerIndex != 0
+                ) cOn else null
+            "ASSIST" -> if (peakIndex != 0 || histIndex != 0) cOn else null
+            "LOOK" -> if (lookIndex != 0 || colorIndex != 0 || bokehIndex != 0) cOn else null
+            "QUALITY" ->
+                if (speedIndex != 0 || hiRes || lightIndex != 0 ||
+                    formatList[formatIndex] != ImageCapture.OUTPUT_FORMAT_JPEG
+                ) cOn else null
+            else -> null
+        }
     }
 
     override fun refreshButtons() {
         if (!uiReady) return
         for ((name, b) in buttons) {
-            if (Extras.isExtra(name)) {
-                b.text = Extras.label(this, name)
-                b.background = glass(Extras.tint(this, name), false, 22)
-                continue
-            }
-            when (name) {
-                "AE" -> b.text = if (aeLock) "AE-L" else "AE-C"
-                "AF" -> b.text = if (afLock) "AF-L" else "AF-C"
-                "METER" -> b.text = "METER " + meterNames[meterIndex]
-                "PEAK" -> b.text = "PEAK " + arrayOf("OFF", "GREEN", "EDGES")[peakIndex]
-                "PKLVL" -> b.text = "PEAK LVL $peakLevel"
-                "HIST" -> b.text =
-                    "HIST " + arrayOf("OFF", "LUMA", "RGB", "RED", "GREEN", "BLUE", "WAVE")[histIndex]
-                "TORCH" -> b.text = if (torchOn) "TORCH ON" else "TORCH OFF"
-                "TIMER" -> b.text =
-                    if (timerIndex == 0) "TIMER OFF" else "TIMER ${timerSecs[timerIndex]}s"
-                "LIGHT" -> b.text = "LIGHT " + arrayOf("AUTO", "SMOOTH", "NIGHT")[lightIndex]
-                "LOOK" -> b.text = "LOOK " + lookNames[lookIndex]
-                "WB" -> b.text = "WB " + awbName(awbList[awbIndex])
-                "CAP" -> b.text = "CAP " + speedNames[speedIndex]
-                "HI-RES" -> b.text = if (hiRes) "HI-RES ON" else "HI-RES OFF"
-                "COLOR" -> b.text = "COLOR " + colorNames[colorIndex]
-                "BOKEH" -> b.text = "BOKEH " + bokehNames[bokehIndex]
-                "APERT" -> b.text = String.format("APERT f/%.1f", fNumber(apertureP))
-                "EDGE" -> b.text = "EDGE $edgeP"
-                "RATIO" -> b.text = "RATIO " + ratioNames[ratioIndex]
-                "GRID" -> b.text = "GRID " + gridNames[gridMode]
-                "SOUND" -> b.text = if (soundOn) "SOUND ON" else "SOUND OFF"
-                "FORMAT" -> b.text = formatName(formatList[formatIndex])
-                "BKT" -> b.text = "BKT " + bracketModes[bracketIndex]
-                "BKT-1" -> b.text = "BKT-1 " + bracket1Modes[bracket1Index]
-                "BKT-2" -> b.text = "BKT-2 " + bracket2Modes[bracket2Index]
-                "COMBINE" -> b.text = if (combineOn) "COMBINE ON" else "COMBINE OFF"
-            }
-            b.background = glass(tintFor(name), false, 22)
+            b.text = ringLabel(name)
+            b.background = glass(ringTint(name), false, 22)
         }
         bwBtn.background = glass(if (bwOn) cOn else null, true)
         for ((i, b) in lensBtns.withIndex()) {
             b.background = glass(if (i == lensIndex) cActive else null, true)
         }
+        shakeMeter.visibility = if (Stab.steadyOn) View.VISIBLE else View.GONE
+        GroupUi.refresh()
     }
 
     override fun updateBottomRow() {
@@ -876,7 +662,7 @@ class MainActivity : CamCore() {
                 lensBtns.add(b)
             }
         } else {
-            lensBox.visibility = View.GONE
+            lensBox.visibility = View.INVISIBLE
         }
     }
 
@@ -999,6 +785,19 @@ class MainActivity : CamCore() {
                 topMargin = dp(380)
             }
         )
+        shakeMeter = ShakeMeterView(this)
+        shakeMeter.visibility = View.GONE
+        root.addView(
+            shakeMeter,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                rightMargin = dp(10)
+                topMargin = dp(66)
+            }
+        )
+        Shake.onLevel = { l -> shakeMeter.set(l) }
         countdown = CountdownView(this)
         root.addView(
             countdown,
@@ -1033,12 +832,16 @@ class MainActivity : CamCore() {
 
         bwBtn = roundButton("B&W", 11f) { toggleBw() }
         zoomBtn = roundButton("1x", 13f) { toggleZoom() }
-        resetBtn = roundButton("RESET", 10f) { resetAll(true) }
+        resetBtn = roundButton("RESET", 10f) {
+            SettingsUi.close(this)
+            GroupUi.close(this)
+            resetAll(true)
+        }
         resetBtn.background = glass(cRed, true)
         lensBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            visibility = View.GONE
+            visibility = View.INVISIBLE
         }
         val leftBox = LinearLayout(this).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -1050,7 +853,7 @@ class MainActivity : CamCore() {
         }
         bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(16), 0, dp(16), 0)
+            setPadding(dp(27), 0, dp(27), 0)
             addView(leftBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(midBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(lensBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
@@ -1154,7 +957,13 @@ class MainActivity : CamCore() {
         tapDetector = GestureDetector(this,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
-                    if (!scaleDetector.isInProgress) onTapPreview(e.x, e.y)
+                    if (scaleDetector.isInProgress) return true
+                    if (SettingsUi.isOpen || GroupUi.isOpen) {
+                        SettingsUi.close(this@MainActivity)
+                        GroupUi.close(this@MainActivity)
+                        return true
+                    }
+                    onTapPreview(e.x, e.y)
                     return true
                 }
             })
@@ -1178,6 +987,7 @@ class MainActivity : CamCore() {
         super.onPause()
         stopMeterLoop()
         cancelTimer()
+        Shake.stop()
         if (torchOn) {
             torchOn = false
             try {
@@ -1190,6 +1000,7 @@ class MainActivity : CamCore() {
     override fun onResume() {
         super.onResume()
         if (!hwMeter && meterIndex != 0 && meterNames.size > 1) startMeterLoop()
+        if (Stab.steadyOn) Shake.start(this)
     }
 
     override fun onDestroy() {
