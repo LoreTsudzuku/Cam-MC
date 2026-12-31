@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.RectF
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -292,6 +293,9 @@ class StatusCircle(context: Context) : View(context) {
     private var state = 0
     private var label = ""
     private var angle = 0f
+    private var prog = 0f
+    private var anim: ValueAnimator? = null
+    private val green = Color.parseColor("#29A634")
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.argb(150, 255, 255, 255)
@@ -306,8 +310,18 @@ class StatusCircle(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
+    private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#29A634")
+        strokeJoin = Paint.Join.MITER
+        strokeCap = Paint.Cap.BUTT
+    }
+    private val path = Path()
+    private val seg = Path()
+    private val pm = PathMeasure()
 
     fun setIdle() {
+        anim?.cancel()
         state = 0
         label = ""
         animate().cancel()
@@ -317,21 +331,33 @@ class StatusCircle(context: Context) : View(context) {
     }
 
     fun setBusy(text: String) {
+        if (state == 2) anim?.cancel()
         state = 1
         label = text
         invalidate()
     }
 
     fun setDone() {
+        anim?.cancel()
         state = 2
         label = ""
+        prog = 0f
         animate().cancel()
-        scaleX = 0.55f
-        scaleY = 0.55f
+        scaleX = 0.7f
+        scaleY = 0.7f
         animate().scaleX(1f).scaleY(1f)
-            .setDuration(300)
-            .setInterpolator(OvershootInterpolator(3f))
+            .setDuration(320)
+            .setInterpolator(OvershootInterpolator(2.4f))
             .start()
+        val a = ValueAnimator.ofFloat(0f, 1f)
+        a.duration = 380L
+        a.interpolator = DecelerateInterpolator(1.4f)
+        a.addUpdateListener {
+            prog = it.animatedValue as Float
+            invalidate()
+        }
+        a.start()
+        anim = a
         invalidate()
     }
 
@@ -344,9 +370,10 @@ class StatusCircle(context: Context) : View(context) {
         val rad = r - sw
         ringPaint.strokeWidth = sw
         arcPaint.strokeWidth = sw * 1.5f
-        canvas.drawCircle(cx, cy, rad, ringPaint)
         when (state) {
             1 -> {
+                ringPaint.color = Color.argb(150, 255, 255, 255)
+                canvas.drawCircle(cx, cy, rad, ringPaint)
                 angle = (angle + 8f) % 360f
                 canvas.drawArc(
                     RectF(cx - rad, cy - rad, cx + rad, cy + rad),
@@ -361,10 +388,24 @@ class StatusCircle(context: Context) : View(context) {
                 postInvalidateOnAnimation()
             }
             2 -> {
-                textPaint.textSize = rad * 0.95f
-                textPaint.color = Color.parseColor("#66BB6A")
-                val ty = cy - (textPaint.descent() + textPaint.ascent()) / 2f
-                canvas.drawText("✓", cx, ty, textPaint)
+                ringPaint.color = green
+                canvas.drawCircle(cx, cy, rad, ringPaint)
+                val d = rad * 2f
+                val ox = cx - rad
+                val oy = cy - rad
+                path.reset()
+                path.moveTo(ox + d * 0.27f, oy + d * 0.52f)
+                path.lineTo(ox + d * 0.43f, oy + d * 0.69f)
+                path.lineTo(ox + d * 0.74f, oy + d * 0.33f)
+                pm.setPath(path, false)
+                seg.reset()
+                pm.getSegment(0f, pm.length * prog, seg, true)
+                checkPaint.strokeWidth = rad * 0.26f
+                canvas.drawPath(seg, checkPaint)
+            }
+            else -> {
+                ringPaint.color = Color.argb(150, 255, 255, 255)
+                canvas.drawCircle(cx, cy, rad, ringPaint)
             }
         }
     }
