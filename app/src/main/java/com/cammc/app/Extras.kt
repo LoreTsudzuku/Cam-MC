@@ -216,6 +216,7 @@ internal object SettingsUi {
             core.soundOn = !core.soundOn
             core.sfx.enabled = core.soundOn
         })
+        c.addView(row(core, { "DONE" }) { close(core) })
 
         core.rootView.addView(
             gp,
@@ -235,8 +236,7 @@ internal object SettingsUi {
 
 internal object Extras {
     private val names = setOf(
-        "SETTINGS", "WB K", "TINT", "LONG", "BURST", "NIGHT", "SUPER", "HQ", "BOOST",
-        "AI ZOOM", "STEADY", "BEST OF N"
+        "SETTINGS", "WB K", "TINT", "LONG", "BURST", "NIGHT", "SUPER", "HQ", "BOOST", "AI ZOOM"
     )
     private val blue = Color.parseColor("#4F8CFF")
     private val green = Color.parseColor("#34C759")
@@ -252,30 +252,21 @@ internal object Extras {
                 l.add(ExtraDef("TINT", 1) { select("TINT") })
             }
             2 -> {
-                l.add(ExtraDef("STEADY", 2) { Stab.toggleSteady(core) })
-                l.add(ExtraDef("BEST OF N", 2) { Stab.cycleBest(core) })
-                l.add(ExtraDef("AI ZOOM", 2) {
-                    Stab.clearBest()
-                    AiZoom.cycle(core)
-                })
+                l.add(ExtraDef("AI ZOOM", 2) { AiZoom.cycle(core) })
                 l.add(ExtraDef("LONG", 2) {
                     AiZoom.reset()
-                    Stab.clearBest()
                     LongExp.cycle(core)
                 })
                 l.add(ExtraDef("NIGHT", 2) {
                     AiZoom.reset()
-                    Stab.clearBest()
                     NightSr.cycleNight(core)
                 })
                 l.add(ExtraDef("SUPER", 2) {
                     AiZoom.reset()
-                    Stab.clearBest()
                     NightSr.cycleSuper(core)
                 })
                 l.add(ExtraDef("BOOST", 2) {
                     AiZoom.reset()
-                    Stab.clearBest()
                     Boost.cycle(core)
                 })
                 l.add(ExtraDef("HQ", 2) { Boost.toggleHq(core) })
@@ -299,8 +290,6 @@ internal object Extras {
         "BOOST" -> Boost.label()
         "HQ" -> if (Boost.hqOn) "HQ ON" else "HQ OFF"
         "AI ZOOM" -> AiZoom.label()
-        "STEADY" -> Stab.steadyLabel()
-        "BEST OF N" -> Stab.bestLabel()
         else -> name
     }
 
@@ -314,8 +303,6 @@ internal object Extras {
         "BOOST" -> if (Boost.index != 0) green else null
         "HQ" -> if (Boost.hqOn) green else null
         "AI ZOOM" -> if (AiZoom.index != 0) green else null
-        "STEADY" -> if (Stab.steadyOn) green else null
-        "BEST OF N" -> if (Stab.bestIndex != 0) green else null
         else -> null
     }
 
@@ -377,7 +364,6 @@ internal object Extras {
 
     fun capture(core: CamCore): Boolean {
         Boost.applyNow(core)
-        if (Stab.capture(core)) return true
         if (AiZoom.capture(core)) return true
         if (LongExp.capture(core)) return true
         if (NightSr.capture(core)) return true
@@ -442,7 +428,6 @@ internal object Extras {
         NightSr.reset()
         Boost.reset()
         AiZoom.reset()
-        Stab.reset()
         core.syncPreviewMode()
     }
 }
